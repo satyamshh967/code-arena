@@ -1,6 +1,6 @@
 # collab-code 💻⚡
 
-> **Enterprise Distributed Real-Time Collaborative Coding Platform with CRDTs, Redis Horizontal Scaling & Sandboxed Asynchronous Execution**
+> **Real-time collaborative coding platform with CRDT-based editing, Redis-backed horizontal scaling and sandboxed asynchronous code execution**
 
 [![React](https://img.shields.io/badge/Frontend-React_%2B_Monaco-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev/)
 [![CRDT](https://img.shields.io/badge/CRDT-Yjs_%2B_y--monaco-e11d48?style=flat-square)](https://yjs.dev/)
@@ -9,6 +9,15 @@
 [![Backend](https://img.shields.io/badge/Backend-Node.js_%2B_Express-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Docker](https://img.shields.io/badge/Sandboxed_Runner-Docker-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docker.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+---
+
+## TL;DR
+
+- **What it is:** A multi-user code editor where several people edit the same file at once and run code together in the browser.
+- **What I built:** Conflict-free live editing on Yjs CRDTs, Socket.io servers scaled across instances with a Redis adapter, and queued code execution (BullMQ) inside CPU- and memory-limited Docker containers.
+- **Stack:** React, Monaco, Yjs, Socket.io, Redis, BullMQ, Node.js, Express, Docker
+- **Where to look first:** the architecture diagram and the Quickstart below.
 
 ---
 
