@@ -729,7 +729,7 @@ const HomePage = () => {
                   fontSize: '0.82rem',
                   userSelect: 'none'
                 }}>
-                  No public sessions running. Create a new room to start collaborating!
+                  No public rooms right now. Rooms are private unless their creator lists them.
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
@@ -762,7 +762,6 @@ const HomePage = () => {
                           {room.usersCount > 0
                             ? <span style={{ color: '#10b981' }}>{room.usersCount} online</span>
                             : <span>idle</span>}
-                          {room.isInterviewRoom && <><span>•</span><span style={{ color: '#fbbf24' }}>interview</span></>}
                         </div>
                       </div>
                       <ArrowRight size={14} color="#a78bfa" />
