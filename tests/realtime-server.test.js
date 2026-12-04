@@ -281,4 +281,61 @@ test('Real-time server integration', async (t) => {
     assert.deepStrictEqual(statuses.map((s) => s.status), ['queued', 'running']);
     assert.strictEqual(statuses[0].runBy, 'Runner');
   });
+  await t.test('room directory lists only opted-in, non-interview rooms', async () => {
+    const create = async (body) => (await fetch(`${httpBase}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    })).json();
+
+    const listed = await create({ name: 'Open', isPublic: true });
+    const unlisted = await create({ name: 'Quiet' });
+    const interview = await create({ name: 'Secret interview', isInterview: true, isPublic: true });
+
+    assert.strictEqual(listed.isPublic, true);
+    assert.strictEqual(interview.isPublic, false, 'interview rooms can never be public');
+
+    const ids = (await (await fetch(`${httpBase}/api/rooms`)).json()).map((r) => r.id);
+    assert.ok(ids.includes(listed.id));
+    assert.ok(!ids.includes(unlisted.id));
+    assert.ok(!ids.includes(interview.id));
+
+    // Rooms created implicitly by joining a URL stay unlisted too
+    const socket = await connectSocket();
+    cleanups.push(() => socket.close());
+    await joinRoom(socket, 'adhoc-room', 'Walker');
+    const after = (await (await fetch(`${httpBase}/api/rooms`)).json()).map((r) => r.id);
+    assert.ok(!after.includes('adhoc-room'));
+
+    const detail = await (await fetch(`${httpBase}/api/rooms/${listed.id}`)).json();
+    assert.strictEqual(detail.ownerToken, undefined, 'owner token must never be echoed back');
+  });
+
+  await t.test('deleting a room requires its owner token and an empty room', async () => {
+    const room = await (await fetch(`${httpBase}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Disposable' })
+    })).json();
+    assert.ok(room.ownerToken && room.ownerToken.length >= 24);
+
+    const del = (headers = {}) => fetch(`${httpBase}/api/rooms/${room.id}`, { method: 'DELETE', headers });
+
+    assert.strictEqual((await del()).status, 401);
+    assert.strictEqual((await del({ Authorization: 'Bearer wrong-token' })).status, 403);
+
+    const socket = await connectSocket();
+    await joinRoom(socket, room.id, 'Occupant');
+    assert.strictEqual((await del({ 'X-Room-Token': room.ownerToken })).status, 409);
+    const left = new Promise((r) => setTimeout(r, 100));
+    socket.close();
+    await left;
+
+    assert.strictEqual((await del({ Authorization: `Bearer ${room.ownerToken}` })).status, 200);
+    assert.strictEqual((await fetch(`${httpBase}/api/rooms/${room.id}`)).status, 404);
+
+    // Ad-hoc rooms have no owner token, so nobody can delete them remotely
+    const adhoc = await fetch(`${httpBase}/api/rooms/adhoc-room`, { method: 'DELETE', headers: { 'X-Room-Token': 'null' } });
+    assert.strictEqual(adhoc.status, 403);
+  });
 });
