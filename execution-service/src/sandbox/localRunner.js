@@ -6,6 +6,22 @@ import { normalizeLanguage } from './securityPolicy.js';
 
 export const MAX_OUTPUT_BYTES = 512 * 1024; // 512 KB across stdout + stderr
 export const TIMEOUT_MS = 5000;              // 5 seconds
+/**
+ * The local runner is plain child processes on the host: resource limits and
+ * an env allowlist, but no filesystem or network isolation. It is a dev
+ * convenience only. ALLOW_LOCAL_SANDBOX=true/false overrides; otherwise it is
+ * enabled everywhere except NODE_ENV=production, where Docker is required.
+ */
+export const isLocalSandboxAllowed = (env = process.env) => {
+  const flag = String(env.ALLOW_LOCAL_SANDBOX || '').trim().toLowerCase();
+  if (flag === 'true' || flag === '1') return true;
+  if (flag === 'false' || flag === '0') return false;
+  return env.NODE_ENV !== 'production';
+};
+
+export const LOCAL_SANDBOX_DISABLED_MESSAGE =
+  'Code execution is unavailable: the Docker sandbox is not reachable and the unisolated local runner is disabled in production.';
+
 const TRUNCATION_NOTICE = '\n[Output truncated: exceeded 512KB limit to prevent memory exhaustion]';
 
 // Only these variables are forwarded to user code. Everything else (Redis URLs,

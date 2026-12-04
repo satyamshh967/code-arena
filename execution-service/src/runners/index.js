@@ -1,5 +1,5 @@
 import { dockerManager } from '../sandbox/dockerManager.js';
-import { runLocalSandbox } from '../sandbox/localRunner.js';
+import { runLocalSandbox, isLocalSandboxAllowed, LOCAL_SANDBOX_DISABLED_MESSAGE } from '../sandbox/localRunner.js';
 import { normalizeLanguage } from '../sandbox/securityPolicy.js';
 
 /**
@@ -36,7 +36,10 @@ export const executeCode = async (language, code, stdin = '', onChunk = null) =>
       return { output, error, exitCode, executionTime: Date.now() - startTime };
     }
 
-    // Local process fallback when no Docker daemon is reachable
+    // Local process fallback when no Docker daemon is reachable (never in production)
+    if (!isLocalSandboxAllowed()) {
+      return { output: '', error: LOCAL_SANDBOX_DISABLED_MESSAGE, exitCode: -1, executionTime: Date.now() - startTime };
+    }
     return await runLocalSandbox(lang, code, stdin, onChunk);
   } catch (err) {
     return {

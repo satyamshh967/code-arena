@@ -46,6 +46,8 @@ services:
       - "127.0.0.1:3002:3002"
     environment:
       - PORT=3002
+      # Production refuses the unisolated local runner; Docker is required
+      - NODE_ENV=production
       - EXECUTION_SERVICE_TOKEN=${EXECUTION_SERVICE_TOKEN:-}
       - REDIS_URL=redis://redis:6379
       - EXECUTION_TIMEOUT=5000

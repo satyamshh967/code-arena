@@ -115,7 +115,7 @@
   * **Strict Timeout**: 5 seconds maximum execution time with immediate `SIGKILL` termination.
   * **Network Isolation**: `--network=none` to completely block outbound requests or reverse shells.
   * **Buffer Limit**: 512 KB cap on stdout/stderr to prevent memory exhaustion attacks.
-  * **Safe Development Fallback**: Built-in isolated process sandbox when the Docker daemon is unavailable.
+  * **Development Fallback**: When the Docker daemon is unavailable, a local process runner (time, memory, output and env limits, but no filesystem/network isolation) is used outside production. With `NODE_ENV=production` it is disabled and runs fail until Docker is reachable (override with `ALLOW_LOCAL_SANDBOX=true` only if you accept the risk).
 
 ---
 
@@ -142,15 +142,26 @@
 4. **Access the application**:
    - Web Client: [http://localhost:3000](http://localhost:3000)
    - Signaling & Yjs Server: [http://localhost:3001](http://localhost:3001)
-   - Execution Microservice: [http://localhost:3002](http://localhost:3002)
-   - Redis Service: `localhost:6379`
+   - Execution Microservice: [http://localhost:3002](http://localhost:3002) (bound to localhost; internal only)
+   - Redis Service: `localhost:6379` (bound to localhost)
+
+#### Security settings for deployment
+
+| Variable | Service | Purpose |
+| --- | --- | --- |
+| `CORS_ORIGINS` | server | Comma-separated browser origins allowed to use the API, Socket.io and Yjs sockets. Defaults to `CLIENT_URL`; any localhost origin is also accepted outside production. |
+| `EXECUTION_SERVICE_TOKEN` | server + execution-service | Shared secret. When set, the execution service rejects `/execute` calls that don't present it. Set the same random value on both. |
+| `NODE_ENV=production` | execution-service | Disables the unisolated local runner, so code only ever runs in Docker containers. |
+| `ALLOW_LOCAL_SANDBOX` | execution-service, server | `true`/`false` to override the rule above. |
+
+Rooms are unlisted by default: `GET /api/rooms` only returns rooms created with `isPublic: true`, and never interview rooms. `POST /api/rooms` returns a one-time `ownerToken`; `DELETE /api/rooms/:id` requires it (`Authorization: Bearer <token>`) and only works on an empty room.
 
 ---
 
 ### Option B: Local Development Setup
 
 #### Prerequisites
-- Node.js 18+
+- Node.js 20+
 - Redis (optional — services automatically fall back to resilient in-memory mode if Redis is offline)
 
 1. **Install dependencies**:

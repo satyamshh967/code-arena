@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { runLocalSandbox } from '../execution-service/src/sandbox/localRunner.js';
+import { runLocalSandbox, isLocalSandboxAllowed } from '../execution-service/src/sandbox/localRunner.js';
+import { executeCode } from '../execution-service/src/runners/index.js';
 import { validateCode, normalizeLanguage } from '../execution-service/src/sandbox/securityPolicy.js';
-import { DockerManager } from '../execution-service/src/sandbox/dockerManager.js';
+import { DockerManager, dockerManager } from '../execution-service/src/sandbox/dockerManager.js';
 
 test('Sandbox Confinement & Security Verification', async (t) => {
   await t.test('strictly terminates infinite loops within 5.0 seconds', async () => {
@@ -140,5 +141,33 @@ test('Sandbox Confinement & Security Verification', async (t) => {
     const flood = manager.collectLogs(Buffer.concat([frame(2, 'x'.repeat(400 * 1024)), frame(1, 'y'.repeat(400 * 1024))]));
     assert.ok(flood.output.length + flood.error.length <= 512 * 1024 + 200);
     assert.ok(flood.output.includes('[Output truncated'));
+  });
+  await t.test('local process runner is disabled in production unless explicitly allowed', () => {
+    assert.strictEqual(isLocalSandboxAllowed({ NODE_ENV: 'development' }), true);
+    assert.strictEqual(isLocalSandboxAllowed({}), true);
+    assert.strictEqual(isLocalSandboxAllowed({ NODE_ENV: 'production' }), false);
+    assert.strictEqual(isLocalSandboxAllowed({ NODE_ENV: 'production', ALLOW_LOCAL_SANDBOX: 'true' }), true);
+    assert.strictEqual(isLocalSandboxAllowed({ NODE_ENV: 'development', ALLOW_LOCAL_SANDBOX: 'false' }), false);
+  });
+
+  await t.test('without Docker, production refuses to run code instead of falling back', async () => {
+    const originalCheck = dockerManager.isDockerAvailable;
+    const originalEnv = process.env.NODE_ENV;
+    dockerManager.isDockerAvailable = async () => false;
+    process.env.NODE_ENV = 'production';
+    try {
+      const refused = await executeCode('javascript', 'console.log("should not run")');
+      assert.strictEqual(refused.exitCode, -1);
+      assert.strictEqual(refused.output, '');
+      assert.match(refused.error, /Docker sandbox is not reachable/);
+
+      process.env.NODE_ENV = 'development';
+      const ran = await executeCode('javascript', 'console.log("dev ok")');
+      assert.strictEqual(ran.output.trim(), 'dev ok');
+    } finally {
+      dockerManager.isDockerAvailable = originalCheck;
+      if (originalEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalEnv;
+    }
   });
 });

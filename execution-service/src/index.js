@@ -5,6 +5,8 @@ import dotenv from 'dotenv';
 import { executeCode } from './runners/index.js';
 import { validateCode } from './sandbox/securityPolicy.js';
 import { startExecutionWorker } from './worker/executionWorker.js';
+import { dockerManager } from './sandbox/dockerManager.js';
+import { isLocalSandboxAllowed } from './sandbox/localRunner.js';
 
 dotenv.config();
 
@@ -58,6 +60,11 @@ app.post('/execute', async (req, res) => {
 // Start BullMQ asynchronous worker
 startExecutionWorker();
 
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
   console.log(`Execution service listening on port ${PORT}`);
+  if (!(await dockerManager.isDockerAvailable())) {
+    console.warn(isLocalSandboxAllowed()
+      ? '⚠️  Docker unreachable: using the local process runner (no filesystem/network isolation; development only).'
+      : '⛔ Docker unreachable and the local runner is disabled (production): runs will fail until Docker is available.');
+  }
 });

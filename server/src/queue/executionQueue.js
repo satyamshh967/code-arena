@@ -28,10 +28,14 @@ const BULL_STATE_MAP = {
 const runInProcessFallback = async (language, code, stdin) => {
   let sandbox;
   try {
-    const [{ runLocalSandbox }, { validateCode }] = await Promise.all([
+    const [{ runLocalSandbox, isLocalSandboxAllowed, LOCAL_SANDBOX_DISABLED_MESSAGE }, { validateCode }] = await Promise.all([
       import('../../../execution-service/src/sandbox/localRunner.js'),
       import('../../../execution-service/src/sandbox/securityPolicy.js')
     ]);
+    // Same rule as the execution service: no unisolated runs in production
+    if (!isLocalSandboxAllowed()) {
+      return { output: '', error: LOCAL_SANDBOX_DISABLED_MESSAGE, exitCode: -1, executionTime: 0 };
+    }
     sandbox = { runLocalSandbox, validateCode };
   } catch (err) {
     return {
