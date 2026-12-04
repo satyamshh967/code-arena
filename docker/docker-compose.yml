@@ -2,8 +2,9 @@ services:
   redis:
     image: redis:7-alpine
     container_name: collab-redis
+    # Bound to localhost only: Redis has no password here
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     restart: unless-stopped
     command: redis-server --save "" --appendonly no
     healthcheck:
@@ -25,7 +26,10 @@ services:
       - NODE_ENV=production
       - REDIS_URL=redis://redis:6379
       - CLIENT_URL=http://localhost:3000
+      # Comma-separated browser origins allowed to use the API and sockets
+      - CORS_ORIGINS=http://localhost:3000
       - EXECUTION_SERVICE_URL=http://execution-service:3002
+      - EXECUTION_SERVICE_TOKEN=${EXECUTION_SERVICE_TOKEN:-}
     depends_on:
       redis:
         condition: service_healthy
@@ -36,10 +40,13 @@ services:
     build:
       context: ../execution-service
     container_name: collab-execution-service
+    # Internal service that runs untrusted code: only the server should reach
+    # it (over collab-network). Published on localhost for debugging only.
     ports:
-      - "3002:3002"
+      - "127.0.0.1:3002:3002"
     environment:
       - PORT=3002
+      - EXECUTION_SERVICE_TOKEN=${EXECUTION_SERVICE_TOKEN:-}
       - REDIS_URL=redis://redis:6379
       - EXECUTION_TIMEOUT=5000
       - MAX_MEMORY=128m

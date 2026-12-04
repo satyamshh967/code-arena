@@ -6,7 +6,7 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import rateLimit from 'express-rate-limit';
 
-import { config } from './config/index.js';
+import { config, isOriginAllowed } from './config/index.js';
 import roomRoutes from './routes/room.js';
 import executeRoutes from './routes/execute.js';
 import { errorHandler } from './middleware/errorHandler.js';
@@ -19,11 +19,15 @@ const app = express();
 const server = http.createServer(app);
 
 // Socket.io setup with heartbeat pings
+const corsOrigin = (origin, callback) => callback(null, isOriginAllowed(origin));
+
 const io = new Server(server, {
   cors: {
-    origin: '*',
+    origin: corsOrigin,
     methods: ['GET', 'POST']
   },
+  // CORS headers do not apply to WebSocket upgrades, so check Origin directly
+  allowRequest: (req, callback) => callback(null, isOriginAllowed(req.headers.origin)),
   pingInterval: 10000,
   pingTimeout: 5000,
   transports: ['websocket', 'polling']
@@ -34,7 +38,7 @@ configureSocketAdapter(io);
 
 // Middleware
 app.use(helmet());
-app.use(cors({ origin: '*' }));
+app.use(cors({ origin: corsOrigin }));
 app.use(express.json({ limit: '1mb' }));
 if (config.nodeEnv !== 'test') app.use(morgan('dev'));
 

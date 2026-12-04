@@ -337,4 +337,42 @@ test('Real-time server integration', async (t) => {
     const adhoc = await fetch(`${httpBase}/api/rooms/adhoc-room`, { method: 'DELETE', headers: { 'X-Room-Token': 'null' } });
     assert.strictEqual(adhoc.status, 403);
   });
+  await t.test('foreign browser origins are refused on HTTP, Socket.io and Yjs', async () => {
+    const evil = 'https://evil.example';
+
+    const foreign = await fetch(`${httpBase}/api/rooms`, { headers: { Origin: evil } });
+    assert.strictEqual(foreign.headers.get('access-control-allow-origin'), null);
+    const preflight = await fetch(`${httpBase}/api/rooms/x`, {
+      method: 'OPTIONS',
+      headers: { Origin: evil, 'Access-Control-Request-Method': 'DELETE' }
+    });
+    assert.strictEqual(preflight.headers.get('access-control-allow-origin'), null);
+
+    const local = await fetch(`${httpBase}/api/rooms`, { headers: { Origin: 'http://localhost:3000' } });
+    assert.strictEqual(local.headers.get('access-control-allow-origin'), 'http://localhost:3000');
+
+    const socketError = await new Promise((resolve) => {
+      const s = ioClient(httpBase, {
+        transports: ['websocket'], forceNew: true, reconnection: false, extraHeaders: { origin: evil }
+      });
+      s.once('connect', () => { s.close(); resolve(null); });
+      s.once('connect_error', (err) => { s.close(); resolve(err); });
+    });
+    assert.ok(socketError, 'Socket.io must reject a foreign origin');
+
+    const yjsStatus = await new Promise((resolve) => {
+      const ws = new WebSocket(`${wsBase}/origin-room`, { origin: evil });
+      ws.once('open', () => { ws.close(); resolve('open'); });
+      ws.once('unexpected-response', (req, res) => resolve(res.statusCode));
+      ws.once('error', () => resolve('error'));
+    });
+    assert.strictEqual(yjsStatus, 403);
+
+    const allowed = await new Promise((resolve) => {
+      const ws = new WebSocket(`${wsBase}/origin-room`, { origin: 'http://localhost:3000' });
+      ws.once('open', () => { ws.close(); resolve(true); });
+      ws.once('error', () => resolve(false));
+    });
+    assert.ok(allowed, 'the configured client origin must still connect');
+  });
 });
