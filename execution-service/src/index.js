@@ -1,5 +1,5 @@
+import crypto from 'crypto';
 import express from 'express';
-import cors from 'cors';
 import helmet from 'helmet';
 import dotenv from 'dotenv';
 import { executeCode } from './runners/index.js';
@@ -11,8 +11,19 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 3002;
 
+// This service runs arbitrary code, so it is internal only: no CORS headers
+// (browsers can never call it directly), and when EXECUTION_SERVICE_TOKEN is
+// set every /execute call must present it. Only the main server should know it.
+const SERVICE_TOKEN = process.env.EXECUTION_SERVICE_TOKEN || '';
+
+const hasValidServiceToken = (req) => {
+  if (!SERVICE_TOKEN) return true;
+  const provided = Buffer.from(req.get('x-execution-token') || '');
+  const expected = Buffer.from(SERVICE_TOKEN);
+  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+};
+
 app.use(helmet());
-app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 
 app.get('/health', (req, res) => {
@@ -21,6 +32,9 @@ app.get('/health', (req, res) => {
 
 // Direct execution endpoint (fallback / synchronous proxy)
 app.post('/execute', async (req, res) => {
+  if (!hasValidServiceToken(req)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
   const { code, language, stdin = '' } = req.body || {};
 
   if (typeof code !== 'string' || !code || typeof language !== 'string' || !language) {

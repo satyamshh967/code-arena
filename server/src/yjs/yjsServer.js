@@ -4,6 +4,7 @@ import * as awarenessProtocol from 'y-protocols/awareness';
 import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import { getYDoc, unloadDocIfEmpty } from './persistence.js';
+import { isOriginAllowed } from '../config/index.js';
 
 const MESSAGE_SYNC = 0;
 const MESSAGE_AWARENESS = 1;
@@ -134,6 +135,12 @@ export const setupYjsWebSocket = (server) => {
     const { pathname } = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
     // Socket.io handles its own /socket.io upgrades
     if (pathname === '/yjs' || pathname.startsWith('/yjs/')) {
+      // Browsers do not apply CORS to WebSockets; refuse foreign pages here
+      if (!isOriginAllowed(request.headers.origin)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });

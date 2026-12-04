@@ -115,7 +115,10 @@ export const enqueueExecution = async ({ code, language, stdin = '', roomId = nu
           code,
           language,
           stdin
-        }, { timeout: EXECUTION_HTTP_TIMEOUT_MS });
+        }, {
+          timeout: EXECUTION_HTTP_TIMEOUT_MS,
+          headers: config.executionServiceToken ? { 'X-Execution-Token': config.executionServiceToken } : {}
+        });
         result = res.data;
       } catch (httpErr) {
         if (httpErr.response) {
