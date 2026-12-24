@@ -12,7 +12,7 @@ services:
       interval: 2s
       retries: 30
   api:
-    build: api
+    build: { context: ., dockerfile: api/Dockerfile }
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@db/postgres

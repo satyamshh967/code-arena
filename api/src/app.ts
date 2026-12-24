@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import compression from 'compression';
 import express, { type ErrorRequestHandler, type RequestHandler } from 'express';
 import type pg from 'pg';
 import { z } from 'zod';
@@ -7,7 +8,7 @@ import { body, HttpError, Id, limiter, requireUser, userOf } from './http.ts';
 import { claim, finish, getSubmission, listSubmissions, NewSubmission, renew, Result, submit } from './judging.ts';
 import { problemRoutes } from './problems.ts';
 
-export type Config = AuthConfig & { judgeToken: string; leaseSeconds: number };
+export type Config = AuthConfig & { judgeToken: string; leaseSeconds: number; webDir?: string | undefined };
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest();
 
@@ -46,7 +47,7 @@ const onError: ErrorRequestHandler = (err, _req, res, _next) => {
 };
 
 export function createApp(db: pg.Pool, config: Config) {
-  const app = express().disable('x-powered-by').use(log);
+  const app = express().disable('x-powered-by').use(log, compression());
 
   app.get('/health', async (_req, res) => {
     await db.query('SELECT 1');
@@ -108,6 +109,20 @@ export function createApp(db: pg.Pool, config: Config) {
 
   app.use('/api', body('10kb'), authRoutes(db, config));
 
+  if (config.webDir) {
+    const root = config.webDir;
+    app.use((_req, res, next) => {
+      res.set({
+        'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin',
+      });
+      next();
+    });
+    // Built files carry a hash in their name, so they never change
+    app.use('/assets', express.static(`${root}/assets`, { immutable: true, maxAge: '1y' }));
+    app.use(express.static(root, { index: false }));
+    app.get(/^\/(?!(api|assets)(\/|$))/, (_req, res) => res.sendFile('index.html', { root, headers: { 'Cache-Control': 'no-cache' } }));
+  }
   app.use(() => { throw new HttpError(404, 'NOT_FOUND', 'No such page'); });
   app.use(onError);
   return app;

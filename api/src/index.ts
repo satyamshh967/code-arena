@@ -15,6 +15,7 @@ const env = z.object({
   // Both or neither. Compose passes an empty string for a missing value.
   GITHUB_CLIENT_ID: z.string().default(''),
   GITHUB_CLIENT_SECRET: z.string().default(''),
+  WEB_DIR: z.string().optional(),
   LEASE_SECONDS: z.coerce.number().int().min(2).default(30),
   PORT: z.coerce.number().int().default(4000),
 }).refine((e) => !e.GITHUB_CLIENT_ID === !e.GITHUB_CLIENT_SECRET, 'Set both GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET, or neither')
@@ -27,7 +28,7 @@ await migrate(pool);
 
 const mail = nodemailer.createTransport(env.SMTP_URL, { from: env.MAIL_FROM });
 const app = createApp(pool, {
-  judgeToken: env.JUDGE_TOKEN, leaseSeconds: env.LEASE_SECONDS, publicUrl: env.PUBLIC_URL, organiserEmail: env.ORGANISER_EMAIL,
+  judgeToken: env.JUDGE_TOKEN, leaseSeconds: env.LEASE_SECONDS, publicUrl: env.PUBLIC_URL, organiserEmail: env.ORGANISER_EMAIL, webDir: env.WEB_DIR,
   sendMail: (to, subject, text) => mail.sendMail({ to, subject, text }),
   github: env.GITHUB_CLIENT_ID ? {
     clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET, url: 'https://github.com', apiUrl: 'https://api.github.com',
