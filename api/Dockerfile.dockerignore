@@ -1,0 +1,8 @@
+*
+!api
+!web
+**/node_modules
+**/dist
+**/test
+**/e2e
+**/.env

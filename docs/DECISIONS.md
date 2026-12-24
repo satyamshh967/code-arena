@@ -103,3 +103,47 @@ One section per phase: the choice, the alternatives, why, and what would break a
   anyone looks, or keep data in a file in memory. Both are now tests.
 - **Limit:** memory is read every 10 ms, so a shorter peak can be missed. The container's 1 GB cap still holds.
 - **At 100x:** nothing changes.
+
+## Phase 2
+
+### 12. Codes by email and GitHub, no passwords
+
+- **Choice:** an 8-digit code by email, or GitHub. The session is a random token in a cookie that scripts
+  cannot read. The database keeps only its hash.
+- **Alternatives:** passwords, a sign-in service, or JWTs.
+- **Why:** with no passwords there is nothing to leak or reset. A stored session can be ended at once, and a
+  changed role counts on the next request. A JWT keeps working until it expires.
+- **Cost:** sign-in depends on email arriving. Students should sign in before the contest day.
+- **At 100x:** one indexed lookup per request is fine. The rate limits in memory must move to Postgres.
+
+### 13. An edit cancels the reference check
+
+- **Choice:** publishing needs an accepted run of the reference solution, and every edit forgets that run.
+  A published problem must be unpublished before it can change.
+- **Alternatives:** version every problem, or check only when asked.
+- **Why:** a wrong test in a contest is the worst failure for trust. One empty column makes "it passed, but
+  for older tests" impossible.
+- **Cost:** fixing a typo means checking again, which takes seconds. Editing during a contest needs thought in phase 3.
+- **At 100x:** nothing changes.
+
+### 14. Show output only for samples
+
+- **Choice:** samples run first. If one fails, the student sees the program's output. After that, only the test number.
+- **Alternatives:** never show output, or add a separate "run" button.
+- **Why:** it helps most beginners' mistakes and leaks nothing: samples are public, and no hidden test has run yet.
+- **At 100x:** nothing changes.
+
+### 15. The API serves the pages
+
+- **Choice:** one container and one address for pages and API.
+- **Alternatives:** a separate web server or a static host.
+- **Why:** the same address means no CORS rules and simple cookies, and one less thing to break on contest day.
+- **At 100x:** put a CDN in front of `/assets`. Those files never change under the same name.
+
+### 16. CodeMirror for solving, not Monaco
+
+- **Choice:** CodeMirror 6, loaded after the problem text.
+- **Alternatives:** Monaco, as in the older editor.
+- **Why:** it works on phones and with screen readers. It is still our largest file (245 KB compressed), so
+  the text does not wait for it.
+- **At 100x:** nothing changes. It is a static file.

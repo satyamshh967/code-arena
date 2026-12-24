@@ -14,6 +14,7 @@ import (
 const (
 	maxOutput        = 16 << 20
 	maxCompileOutput = 8 << 10
+	maxShownOutput   = 4 << 10
 	compileMemoryKB  = 640 << 10
 	compileMs        = 15000
 )
@@ -31,6 +32,7 @@ type job struct {
 	Source        string `json:"source"`
 	TimeLimitMs   int    `json:"timeLimitMs"`
 	MemoryLimitMB int    `json:"memoryLimitMb"`
+	Samples       int    `json:"samples"` // how many of the first tests are public
 	Tests         []test `json:"tests"`
 }
 
@@ -92,6 +94,10 @@ func (w *worker) judge(ctx context.Context, j job) (result, error) {
 		if r.Verdict, r.Message = verdict(lang, res, t.Expected); r.Verdict != "accepted" {
 			failed := i + 1
 			r.FailedTest = &failed
+			// Safe for a sample: it is public, and no hidden test has run yet.
+			if i < j.Samples && r.Verdict == "wrong_answer" {
+				r.Message = strings.ToValidUTF8(string(res.Output[:min(len(res.Output), maxShownOutput)]), "?")
+			}
 			return r, nil
 		}
 	}

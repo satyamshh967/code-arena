@@ -2,7 +2,7 @@
 // Needs Docker, Postgres and the language images. JUDGE_BIN is the built worker.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { after, before, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -14,7 +14,8 @@ const url = new URL(process.env.DATABASE_URL!);
 url.pathname = name;
 const env = {
   ...process.env, DATABASE_URL: url.href, PORT: '4100', LEASE_SECONDS: '3',
-  API_TOKEN: randomBytes(32).toString('hex'), JUDGE_TOKEN: randomBytes(32).toString('hex'),
+  JUDGE_TOKEN: randomBytes(32).toString('hex'), PUBLIC_URL: 'http://localhost:4100', ORGANISER_EMAIL: 'boss@college.test',
+  SMTP_URL: 'smtp://localhost:1', MAIL_FROM: 'arena@college.test', // no mail is sent here
   API_URL: 'http://localhost:4100', JUDGE_NAME: 'crash-test', JUDGE_SLOTS: '2',
 };
 const running = new Set<ChildProcess>();
@@ -40,7 +41,8 @@ const stop = async (child: ChildProcess, signal: NodeJS.Signals) => {
   child.kill(signal);
   await exited;
 };
-const headers = { Authorization: `Bearer ${env.API_TOKEN}`, 'Content-Type': 'application/json' };
+const session = randomBytes(32).toString('base64url');
+const headers = { Cookie: `session=${session}`, 'Content-Type': 'application/json' };
 async function submit(source: string, key: string = randomUUID()): Promise<string> {
   const res = await fetch(`${env.API_URL}/api/submissions`, {
     method: 'POST', headers: { ...headers, 'Idempotency-Key': key },
@@ -68,8 +70,10 @@ before(async () => {
   await startApi().then((child) => stop(child, 'SIGTERM')); // creates the tables, and stops cleanly
   db = new pg.Client({ connectionString: url.href });
   await db.connect();
-  await db.query(`WITH p AS (INSERT INTO problems (slug, time_limit_ms, memory_limit_mb) VALUES ('echo', 2000, 64) RETURNING id)
+  await db.query(`WITH p AS (INSERT INTO problems (slug, published, time_limit_ms, memory_limit_mb) VALUES ('echo', true, 2000, 64) RETURNING id)
                   INSERT INTO problem_tests SELECT id, 1, 'hi', 'hi' FROM p`);
+  await db.query(`WITH u AS (INSERT INTO users (email) VALUES ('student@college.test') RETURNING id)
+                  INSERT INTO sessions SELECT $1, id, now() + interval '1 hour' FROM u`, [createHash('sha256').update(session).digest()]);
 });
 after(async () => {
   await Promise.all([...running].map((c) => stop(c, 'SIGTERM')));

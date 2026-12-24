@@ -36,6 +36,18 @@ func judgeWith(t *testing.T, memoryMB int, lang, source string, tests ...test) r
 	return r
 }
 
+func TestOutputIsShownOnlyForSamples(t *testing.T) {
+	t.Parallel()
+	w := &worker{name: "test-" + os.Getenv("JUDGE_RUNTIME"), runtime: os.Getenv("JUDGE_RUNTIME")}
+	for source, want := range map[string]string{"print('x' * 9000)": strings.Repeat("x", maxShownOutput), "print(input())": ""} {
+		r, err := w.judge(context.Background(), job{ID: fmt.Sprint("samples-", len(want)), Attempt: 1, Language: "python", Source: source,
+			TimeLimitMs: 1000, MemoryLimitMB: 128, Samples: 1, Tests: []test{{"a", "a"}, {"secret", "other"}}})
+		if err != nil || r.Verdict != "wrong_answer" || r.Message != want {
+			t.Fatalf("%s: got %+v, error %v", source, r, err)
+		}
+	}
+}
+
 func TestVerdicts(t *testing.T) {
 	sum := []test{{"1 2\n", "3\n"}, {"5 7\n", "12\n"}}
 	for name, c := range map[string]struct {

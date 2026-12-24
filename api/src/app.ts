@@ -1,22 +1,15 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import compression from 'compression';
 import express, { type ErrorRequestHandler, type RequestHandler } from 'express';
 import type pg from 'pg';
 import { z } from 'zod';
-import { claim, finish, getSubmission, NewSubmission, renew, Result, submit } from './judging.ts';
+import { type AuthConfig, authRoutes, loadUser } from './auth.ts';
+import { body, HttpError, Id, limiter, requireUser, userOf } from './http.ts';
+import { claim, finish, getSubmission, listSubmissions, NewSubmission, renew, Result, submit } from './judging.ts';
+import { problemRoutes } from './problems.ts';
 
-export type Config = { apiToken: string; judgeToken: string; leaseSeconds: number };
+export type Config = AuthConfig & { judgeToken: string; leaseSeconds: number; webDir?: string | undefined };
 
-class HttpError extends Error {
-  status: number;
-  code: string;
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-const Id = z.string().regex(/^[1-9]\d{0,17}$/, 'must be a number');
 const sha256 = (s: string) => createHash('sha256').update(s).digest();
 
 const requireToken = (token: string): RequestHandler => (req, _res, next) => {
@@ -34,7 +27,7 @@ const log: RequestHandler = (req, res, next) => {
   res.on('finish', () => {
     if (res.statusCode === 204) return; // idle judges poll all day
     console.log(JSON.stringify({
-      time: new Date().toISOString(), requestId: id, method: req.method, path: req.originalUrl,
+      time: new Date().toISOString(), requestId: id, method: req.method, path: req.originalUrl.split('?')[0],
       status: res.statusCode, ms: Math.round(performance.now() - start),
     }));
   });
@@ -54,28 +47,12 @@ const onError: ErrorRequestHandler = (err, _req, res, _next) => {
 };
 
 export function createApp(db: pg.Pool, config: Config) {
-  const app = express().disable('x-powered-by').use(log);
+  const app = express().disable('x-powered-by').use(log, compression());
 
   app.get('/health', async (_req, res) => {
     await db.query('SELECT 1');
     res.json({ status: 'ok' });
   });
-
-  // Until accounts arrive in phase 2, only holders of the API token can submit.
-  const submissions = express.Router().use(requireToken(config.apiToken), express.json({ limit: '300kb' }));
-  submissions.post('/', async (req, res) => {
-    const key = z.uuid('Idempotency-Key must be a UUID').parse(req.get('idempotency-key'));
-    const result = await submit(db, key, NewSubmission.parse(req.body));
-    if (result === 'unknown_problem') throw new HttpError(404, 'NOT_FOUND', 'No such problem');
-    if (result === 'key_reused') throw new HttpError(422, 'IDEMPOTENCY_KEY_REUSED', 'This key was used for a different submission');
-    res.status(202).json(result);
-  });
-  submissions.get('/:id', async (req, res) => {
-    const submission = await getSubmission(db, Id.parse(req.params.id));
-    if (!submission) throw new HttpError(404, 'NOT_FOUND', 'No such submission');
-    res.json(submission);
-  });
-  app.use('/api/submissions', submissions);
 
   const judge = express.Router().use(requireToken(config.judgeToken), express.json());
   const lost = () => new HttpError(409, 'LEASE_LOST', 'Another attempt owns this job');
@@ -95,6 +72,57 @@ export function createApp(db: pg.Pool, config: Config) {
   });
   app.use('/api/judge', judge);
 
+  // Everything below is for browsers. Another website must not be able to act for someone who is signed in.
+  app.use('/api', (req, res, next) => {
+    const origin = req.get('origin');
+    if (origin && origin !== new URL(config.publicUrl).origin) throw new HttpError(403, 'WRONG_ORIGIN', 'This request came from another website');
+    res.set('Cache-Control', 'no-store');
+    next();
+  }, loadUser(db));
+
+  // Who is asking is checked before a large body is read
+  app.use('/api/problems', (req, res, next) => (req.method === 'GET' ? next() : requireUser('setter', 'organiser')(req, res, next)),
+    body('5mb'), problemRoutes(db));
+
+  const perUser = limiter(20, 1);
+  const submissions = express.Router().use(requireUser(), body('300kb'));
+  submissions.post('/', async (req, res) => {
+    const key = z.uuid('Idempotency-Key must be a UUID').parse(req.get('idempotency-key'));
+    const submission = NewSubmission.parse(req.body);
+    perUser(userOf(res).id);
+    const result = await submit(db, userOf(res).id, key, submission);
+    if (result === 'busy') throw new HttpError(429, 'STILL_JUDGING', 'Wait for the verdicts of your last submissions first');
+    if (result === 'unknown_problem') throw new HttpError(404, 'NOT_FOUND', 'No such problem');
+    if (result === 'key_reused') throw new HttpError(422, 'IDEMPOTENCY_KEY_REUSED', 'This key was used for a different submission');
+    res.status(202).json(result);
+  });
+  submissions.get('/', async (req, res) => {
+    const { problem, before } = z.object({ problem: z.string().max(100), before: Id.optional() }).parse(req.query);
+    res.json({ submissions: await listSubmissions(db, userOf(res).id, problem, before) });
+  });
+  submissions.get('/:id', async (req, res) => {
+    const submission = await getSubmission(db, userOf(res), Id.parse(req.params.id));
+    if (!submission) throw new HttpError(404, 'NOT_FOUND', 'No such submission');
+    res.json(submission);
+  });
+  app.use('/api/submissions', submissions);
+
+  app.use('/api', body('10kb'), authRoutes(db, config));
+
+  if (config.webDir) {
+    const root = config.webDir;
+    app.use((_req, res, next) => {
+      res.set({
+        'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin',
+      });
+      next();
+    });
+    // Built files carry a hash in their name, so they never change
+    app.use('/assets', express.static(`${root}/assets`, { immutable: true, maxAge: '1y' }));
+    app.use(express.static(root, { index: false }));
+    app.get(/^\/(?!(api|assets)(\/|$))/, (_req, res) => res.sendFile('index.html', { root, headers: { 'Cache-Control': 'no-cache' } }));
+  }
   app.use(() => { throw new HttpError(404, 'NOT_FOUND', 'No such page'); });
   app.use(onError);
   return app;
