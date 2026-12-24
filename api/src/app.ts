@@ -3,7 +3,7 @@ import express, { type ErrorRequestHandler, type RequestHandler } from 'express'
 import type pg from 'pg';
 import { z } from 'zod';
 import { type AuthConfig, authRoutes, loadUser } from './auth.ts';
-import { HttpError, Id, limiter, requireUser, userOf } from './http.ts';
+import { body, HttpError, Id, limiter, requireUser, userOf } from './http.ts';
 import { claim, finish, getSubmission, listSubmissions, NewSubmission, renew, Result, submit } from './judging.ts';
 import { problemRoutes } from './problems.ts';
 
@@ -81,15 +81,16 @@ export function createApp(db: pg.Pool, config: Config) {
 
   // Who is asking is checked before a large body is read
   app.use('/api/problems', (req, res, next) => (req.method === 'GET' ? next() : requireUser('setter', 'organiser')(req, res, next)),
-    express.json({ limit: '5mb' }), problemRoutes(db));
+    body('5mb'), problemRoutes(db));
 
   const perUser = limiter(20, 1);
-  const submissions = express.Router().use(requireUser(), express.json({ limit: '300kb' }));
+  const submissions = express.Router().use(requireUser(), body('300kb'));
   submissions.post('/', async (req, res) => {
     const key = z.uuid('Idempotency-Key must be a UUID').parse(req.get('idempotency-key'));
-    const body = NewSubmission.parse(req.body);
+    const submission = NewSubmission.parse(req.body);
     perUser(userOf(res).id);
-    const result = await submit(db, userOf(res).id, key, body);
+    const result = await submit(db, userOf(res).id, key, submission);
+    if (result === 'busy') throw new HttpError(429, 'STILL_JUDGING', 'Wait for the verdicts of your last submissions first');
     if (result === 'unknown_problem') throw new HttpError(404, 'NOT_FOUND', 'No such problem');
     if (result === 'key_reused') throw new HttpError(422, 'IDEMPOTENCY_KEY_REUSED', 'This key was used for a different submission');
     res.status(202).json(result);
@@ -99,13 +100,13 @@ export function createApp(db: pg.Pool, config: Config) {
     res.json({ submissions: await listSubmissions(db, userOf(res).id, problem, before) });
   });
   submissions.get('/:id', async (req, res) => {
-    const submission = await getSubmission(db, userOf(res).id, Id.parse(req.params.id));
+    const submission = await getSubmission(db, userOf(res), Id.parse(req.params.id));
     if (!submission) throw new HttpError(404, 'NOT_FOUND', 'No such submission');
     res.json(submission);
   });
   app.use('/api/submissions', submissions);
 
-  app.use('/api', express.json({ limit: '10kb' }), authRoutes(db, config));
+  app.use('/api', body('10kb'), authRoutes(db, config));
 
   app.use(() => { throw new HttpError(404, 'NOT_FOUND', 'No such page'); });
   app.use(onError);

@@ -1,4 +1,4 @@
-import type { RequestHandler, Response } from 'express';
+import express, { type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
 
 export class HttpError extends Error {
@@ -30,6 +30,12 @@ export const requireUser = (...roles: Role[]): RequestHandler => (_req, res, nex
   if (roles.length && !roles.includes(user.role)) throw new HttpError(403, 'FORBIDDEN', 'Your account cannot do this');
   next();
 };
+
+/** Reads a JSON body. A GET has none, and a compressed one could unpack to far more work than it cost to send. */
+export function body(limit: string): RequestHandler {
+  const parse = express.json({ limit, inflate: false });
+  return (req, res, next) => (req.method === 'GET' || req.method === 'HEAD' ? next() : parse(req, res, next));
+}
 
 /** Allows `max` calls per key in each window. */
 // shortcut: counts in memory, move them to Postgres when there is a second API server

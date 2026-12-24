@@ -43,7 +43,9 @@ export function authRoutes(db: pg.Pool, config: AuthConfig) {
   // A whole college can share one address, so the limit per address is high.
   // shortcut: behind a proxy every request has the proxy's address, set Express's "trust proxy" when deploying
   const perAddress = limiter(300, 60);
-  const perEmail = limiter(5, 15);
+  // Asking from one place cannot stop the owner of an address from asking somewhere else
+  const perEmailHere = limiter(5, 15);
+  const perEmail = limiter(20, 15);
 
   async function signIn(res: Response, email: string, github?: { id: number; name: string }) {
     const role = email === config.organiserEmail ? 'organiser' : null;
@@ -73,9 +75,10 @@ export function authRoutes(db: pg.Pool, config: AuthConfig) {
 
   router.post('/auth/email', async (req, res) => {
     const { email } = z.strictObject({ email: Email }).parse(req.body);
-    perAddress(req.ip ?? '');
+    perEmailHere(`${req.ip} ${email}`);
     perEmail(email);
-    const code = String(randomInt(1_000_000)).padStart(6, '0');
+    perAddress(req.ip ?? '');
+    const code = String(randomInt(100_000_000)).padStart(8, '0');
     await db.query('DELETE FROM login_codes WHERE expires_at < now()');
     const { rows } = await db.query<{ id: string }>(
       `INSERT INTO login_codes (email, code_hash, expires_at) VALUES ($1, $2, now() + $3 * interval '1 minute') RETURNING id`,
@@ -92,7 +95,7 @@ export function authRoutes(db: pg.Pool, config: AuthConfig) {
   });
 
   router.post('/auth/email/verify', async (req, res) => {
-    const { id, code } = z.strictObject({ id: z.uuid(), code: z.string().trim().regex(/^\d{6}$/, 'must be 6 digits') }).parse(req.body);
+    const { id, code } = z.strictObject({ id: z.uuid(), code: z.string().trim().regex(/^\d{8}$/, 'must be 8 digits') }).parse(req.body);
     // The try is counted before the code is compared, so parallel guesses gain nothing
     const { rows } = await db.query<{ email: string; code_hash: Buffer }>(
       `UPDATE login_codes SET attempts = attempts + 1 WHERE id = $1 AND expires_at > now() AND attempts < $2

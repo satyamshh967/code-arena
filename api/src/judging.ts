@@ -1,9 +1,11 @@
 import type pg from 'pg';
 import { z } from 'zod';
-import { Language, text } from './http.ts';
+import { Language, text, type User } from './http.ts';
 
 /** After this many attempts the judge itself is failing, so stop instead of looping for ever. */
 const MAX_ATTEMPTS = 3;
+/** The queue is first come, first served, so one person may not fill it. */
+const MAX_UNFINISHED = 3;
 
 export const NewSubmission = z.strictObject({
   problem: z.string().min(1).max(100),
@@ -22,7 +24,7 @@ export const Result = z.strictObject({
 });
 export type Result = z.infer<typeof Result>;
 
-export type Submitted = { id: string } | 'unknown_problem' | 'key_reused';
+export type Submitted = { id: string } | 'unknown_problem' | 'key_reused' | 'busy';
 
 /** Save and queue in one statement, so a crash cannot leave a submission that is never judged. */
 export async function submit(db: pg.Pool, userId: string, key: string, s: NewSubmission): Promise<Submitted> {
@@ -30,10 +32,12 @@ export async function submit(db: pg.Pool, userId: string, key: string, s: NewSub
     `WITH s AS (
        INSERT INTO submissions (idempotency_key, problem_id, language, source, user_id)
        SELECT $1, id, $3, $4, $5 FROM problems WHERE slug = $2 AND published
+         AND (SELECT count(*) FROM judgings j JOIN submissions o ON o.id = j.submission_id
+              WHERE j.status <> 'done' AND o.user_id = $5) < $6
        ON CONFLICT (user_id, idempotency_key) DO NOTHING RETURNING id
      ), j AS (INSERT INTO judgings (submission_id) SELECT id FROM s)
      SELECT id FROM s`,
-    [key, s.problem, s.language, s.source, userId],
+    [key, s.problem, s.language, s.source, userId, MAX_UNFINISHED],
   );
   if (created.rows[0]) return created.rows[0];
 
@@ -42,20 +46,25 @@ export async function submit(db: pg.Pool, userId: string, key: string, s: NewSub
      FROM submissions s JOIN problems p ON p.id = s.problem_id WHERE s.idempotency_key = $1 AND s.user_id = $5`,
     [key, s.problem, s.language, s.source, userId],
   );
-  if (!rows[0]) return 'unknown_problem';
+  if (!rows[0]) {
+    const { rowCount } = await db.query('SELECT 1 FROM problems WHERE slug = $1 AND published', [s.problem]);
+    return rowCount ? 'busy' : 'unknown_problem';
+  }
   return rows[0].same ? { id: rows[0].id } : 'key_reused';
 }
 
-/** The latest judging, for the person who submitted. `ahead` tells someone waiting that the queue is moving. */
-export async function getSubmission(db: pg.Pool, userId: string, id: string) {
+/** The latest judging, for the person who submitted, or anyone who may edit the problem it checks. `ahead` tells someone waiting that the queue is moving. */
+export async function getSubmission(db: pg.Pool, user: User, id: string) {
   const { rows } = await db.query(
     `SELECT s.id, s.language, s.created_at AS "createdAt", j.status, j.verdict, j.failed_test AS "failedTest",
             j.cpu_ms AS "cpuMs", j.memory_kb AS "memoryKb", j.message,
             CASE WHEN j.status = 'queued' THEN
               (SELECT count(*)::int FROM judgings q WHERE q.status <> 'done' AND q.id < j.id) END AS ahead
      FROM submissions s JOIN judgings j ON j.submission_id = s.id
-     WHERE s.id = $1 AND s.user_id = $2 ORDER BY j.id DESC LIMIT 1`,
-    [id, userId],
+     WHERE s.id = $1 AND (s.user_id = $2 OR EXISTS (
+       SELECT 1 FROM problems WHERE check_id = s.id AND ($3 = 'organiser' OR ($3 = 'setter' AND author_id = $2))))
+     ORDER BY j.id DESC LIMIT 1`,
+    [id, user.id, user.role],
   );
   return rows[0];
 }

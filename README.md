@@ -37,21 +37,14 @@ Open http://localhost:3000.
 You need Linux (or WSL2 on Windows) with Docker, Go 1.26 and `make`. From the repository folder:
 
 ```bash
-sh setup.sh                      # creates .env with random secrets
+sh setup.sh you@example.com      # creates .env with random secrets; this address becomes the organiser
 docker compose up -d --build --wait
 docker compose exec -T db psql -qU postgres < load/seed.sql
 sh judge/run.sh                  # keeps running; JUDGE_RUNTIME=runsc uses gVisor
 ```
 
-In a second terminal, submit a program and read the verdict:
-
-```bash
-. ./.env
-curl -s localhost:4000/api/submissions -H "Authorization: Bearer $API_TOKEN" \
-  -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" -H 'Content-Type: application/json' \
-  -d '{"problem":"sum","language":"python","source":"print(sum(map(int, input().split())))"}'
-curl -s localhost:4000/api/submissions/1 -H "Authorization: Bearer $API_TOKEN"
-```
+The API is at http://localhost:4000. No email leaves your computer: sign-in codes appear at
+http://localhost:8025.
 
 ## Tests
 
@@ -89,7 +82,7 @@ The two halves are not connected yet. See the target design in [docs/PLAN.md](do
 
 ## Known limits
 
-- The new API has one shared token for submitting. Accounts come next.
+- The new API has no pages yet.
 - The judge has not run on a separate machine yet.
 - No accounts in the editor. Anyone with a room ID can read and edit that room.
 - Rooms, chat and snapshots are kept in memory and are lost on restart, so only one server can run.

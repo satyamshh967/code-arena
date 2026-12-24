@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, beforeEach, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { gzipSync } from 'node:zlib';
 import pg from 'pg';
 import { createApp } from '../src/app.ts';
 import { migrate } from '../src/db.ts';
@@ -73,7 +74,7 @@ before(async () => {
     judgeToken: J, leaseSeconds: 30, publicUrl: 'http://arena.test', organiserEmail: 'boss@college.test',
     sendMail: async (to, subject) => {
       if (to.startsWith('broken')) throw new Error('no such mailbox');
-      mails.push({ to, code: subject.slice(0, 6) });
+      mails.push({ to, code: subject.slice(0, 8) });
     },
     github: { clientId: 'id', clientSecret: 'secret', url: githubUrl, apiUrl: githubUrl },
   }).listen(0);
@@ -130,8 +131,9 @@ test('a key cannot be reused for different code', async () => {
 });
 
 test('many judges never take the same job', async () => {
-  const other = await signIn(`${randomUUID()}@college.test`);
-  await Promise.all(Array.from({ length: 40 }, (_, i) => submit(sum, randomUUID(), i % 2 ? student : other)));
+  await db.query(`WITH s AS (INSERT INTO submissions (idempotency_key, problem_id, language, source)
+                    SELECT gen_random_uuid(), id, 'python', 'x' FROM problems, generate_series(1, 40) RETURNING id)
+                  INSERT INTO judgings (submission_id) SELECT id FROM s`);
   const jobs = (await Promise.all(Array.from({ length: 60 }, claim))).filter(Boolean);
   // A claim may find nothing while others hold the rows, so collect the rest one by one
   for (let j = await claim(); j; j = await claim()) jobs.push(j);
@@ -221,7 +223,7 @@ test('an emailed code works once, for five tries and for its own request', async
   const id = await ask(' Asha@College.test ');
   const { to, code } = mails.at(-1)!;
   assert.equal(to, 'asha@college.test');
-  const wrong = code === '000000' ? '000001' : '000000';
+  const wrong = code === '00000000' ? '00000001' : '00000000';
   assert.equal(await codeOf(await verify(id, wrong)), 'WRONG_CODE');
   assert.equal((await verify(randomUUID(), code)).status, 422);
 
@@ -234,7 +236,7 @@ test('an emailed code works once, for five tries and for its own request', async
 
   const second = await ask('asha@college.test');
   const right = mails.at(-1)!.code;
-  for (let i = 0; i < 5; i++) await verify(second, right === '000000' ? '000001' : '000000');
+  for (let i = 0; i < 5; i++) await verify(second, right === '00000000' ? '00000001' : '00000000');
   assert.equal((await verify(second, right)).status, 422);
 
   const old = await ask('asha@college.test');
@@ -322,8 +324,25 @@ test('people cannot see or continue each other\'s submissions', async () => {
 });
 
 test('one person cannot flood the queue', async () => {
-  const statuses = await Promise.all(Array.from({ length: 21 }, async () => (await submit()).status));
-  assert.equal(statuses.filter((s) => s === 429).length, 1);
+  const key = randomUUID();
+  const statuses = [(await submit(sum, key)).status];
+  for (let i = 0; i < 3; i++) statuses.push((await submit()).status);
+  assert.deepEqual(statuses, [202, 202, 202, 429]);
+  assert.equal((await submit(sum, key)).status, 202); // a retry is not a new submission
+  await finish((await claim()).id, accepted(1));
+  assert.equal((await submit()).status, 202);
+  const more = await Promise.all(Array.from({ length: 15 }, async () => (await submit(sum, key)).status));
+  assert.equal(more.filter((s) => s === 429).length, 1); // the 21st request in a minute
+});
+
+test('a compressed body and a body on a GET are not unpacked', async () => {
+  const bomb = gzipSync(JSON.stringify({ email: 'x'.repeat(4_000_000) }));
+  const send = (method: string, path: string) => new Promise<number>((resolve, reject) => {
+    request(base + path, { method, headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', 'Content-Length': bomb.length } },
+      (res) => { res.resume(); resolve(res.statusCode!); }).on('error', reject).end(bomb);
+  });
+  assert.equal(await send('POST', '/api/auth/email'), 415);
+  assert.equal(await send('GET', '/api/problems'), 200);
 });
 
 test('requests from other websites are refused', async () => {
@@ -402,6 +421,13 @@ test('hidden tests and the reference solution never leave the editor', async () 
   assert.equal(((await (await as(setter, 'GET', '/api/problems/double/source')).json()) as any).tests.length, 2);
   const boss = await signIn('boss@college.test');
   assert.equal((await as(boss, 'GET', '/api/problems/double/source')).status, 200);
+
+  // Both people who may edit can follow the check, whoever started it
+  await as(boss, 'POST', '/api/problems/double/unpublish');
+  const { id } = (await (await as(boss, 'POST', '/api/problems/double/check')).json()) as any;
+  for (const [who, status] of [[boss, 200], [setter, 200], [rival, 404], [student, 404]] as const) {
+    assert.equal((await as(who, 'GET', `/api/submissions/${id}`)).status, status);
+  }
 });
 
 test('someone who loses the setter role loses their drafts too', async () => {

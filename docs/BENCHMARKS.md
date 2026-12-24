@@ -27,9 +27,10 @@ Database, API, judge and k6 all ran on it, on the host network.
 **Repeat it** (Linux or WSL2, with gVisor installed):
 
 ```bash
-sh setup.sh && docker compose up -d --build --wait
+sh setup.sh you@example.com && docker compose up -d --build --wait
 docker compose exec -T db psql -qU postgres < load/seed.sql
 JUDGE_RUNTIME=runsc JUDGE_SLOTS=8 sh judge/run.sh     # in one terminal
-. ./.env && export API_TOKEN                          # in another
+export TOKEN=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')   # in another
+docker compose exec -T db psql -qU postgres -v token=$TOKEN < load/people.sql
 PEOPLE=120 API_URL=http://localhost:4000 k6 run load/burst.js
 ```

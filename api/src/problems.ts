@@ -40,12 +40,12 @@ export function problemRoutes(db: pg.Pool) {
       await c.query('BEGIN');
       const result = await work(c);
       await c.query('COMMIT');
+      c.release();
       return result;
     } catch (err) {
-      await c.query('ROLLBACK');
+      // A connection that cannot roll back must not be reused: the next save on it would never be committed
+      await c.query('ROLLBACK').then(() => c.release(), () => c.release(true));
       throw err;
-    } finally {
-      c.release();
     }
   }
 

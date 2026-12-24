@@ -176,7 +176,7 @@ jobs:
           sh judge/run.sh > judge.log 2>&1 &
           api() { curl -fsS -b jar -c jar -H 'Content-Type: application/json' "http://localhost:4000/api/$1" "${@:2}"; }
           login=$(api auth/email -d '{"email":"setter@example.com"}' | jq -r .id)
-          code=$(curl -fsS --retry 5 --retry-all-errors http://localhost:8025/api/v1/message/latest | jq -r .Subject | cut -c1-6)
+          code=$(curl -fsS --retry 5 --retry-all-errors http://localhost:8025/api/v1/message/latest | jq -r .Subject | cut -c1-8)
           api auth/email/verify -d "{\"id\":\"$login\",\"code\":\"$code\"}"
           id=$(api submissions -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
             -d '{"problem":"sum","language":"python","source":"print(sum(map(int, input().split())))"}' | jq -r .id)
