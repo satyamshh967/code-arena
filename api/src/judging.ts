@@ -1,0 +1,113 @@
+import type pg from 'pg';
+import { z } from 'zod';
+
+/** After this many attempts the judge itself is failing, so stop instead of looping for ever. */
+const MAX_ATTEMPTS = 3;
+
+export const NewSubmission = z.strictObject({
+  problem: z.string().min(1).max(100),
+  language: z.enum(['python', 'javascript', 'cpp', 'java']),
+  // Postgres text cannot hold NUL
+  source: z.string().min(1).max(65536).refine((s) => !s.includes('\0'), 'must not contain NUL'),
+});
+export type NewSubmission = z.infer<typeof NewSubmission>;
+
+export const Result = z.strictObject({
+  attempt: z.int().positive(),
+  verdict: z.enum(['accepted', 'wrong_answer', 'time_limit', 'memory_limit', 'runtime_error', 'compile_error', 'judge_error']),
+  failedTest: z.int().positive().nullable(),
+  cpuMs: z.int().nonnegative(),
+  memoryKb: z.int().nonnegative(),
+  message: z.string().max(10000).transform((s) => s.replaceAll('\0', '')),
+});
+export type Result = z.infer<typeof Result>;
+
+export type Submitted = { id: string } | 'unknown_problem' | 'key_reused';
+
+/** Save and queue in one statement, so a crash cannot leave a submission that is never judged. */
+export async function submit(db: pg.Pool, key: string, s: NewSubmission): Promise<Submitted> {
+  const created = await db.query<{ id: string }>(
+    `WITH s AS (
+       INSERT INTO submissions (idempotency_key, problem_id, language, source)
+       SELECT $1, id, $3, $4 FROM problems WHERE slug = $2
+       ON CONFLICT (idempotency_key) DO NOTHING RETURNING id
+     ), j AS (INSERT INTO judgings (submission_id) SELECT id FROM s)
+     SELECT id FROM s`,
+    [key, s.problem, s.language, s.source],
+  );
+  if (created.rows[0]) return created.rows[0];
+
+  const { rows } = await db.query<{ id: string; same: boolean }>(
+    `SELECT s.id, (p.slug = $2 AND s.language = $3 AND s.source = $4) AS same
+     FROM submissions s JOIN problems p ON p.id = s.problem_id WHERE s.idempotency_key = $1`,
+    [key, s.problem, s.language, s.source],
+  );
+  if (!rows[0]) return 'unknown_problem';
+  return rows[0].same ? { id: rows[0].id } : 'key_reused';
+}
+
+/** The latest judging. `ahead` tells someone waiting that the queue is moving. */
+export async function getSubmission(db: pg.Pool, id: string) {
+  const { rows } = await db.query(
+    `SELECT s.id, s.language, s.created_at AS "createdAt", j.status, j.verdict, j.failed_test AS "failedTest",
+            j.cpu_ms AS "cpuMs", j.memory_kb AS "memoryKb", j.message,
+            CASE WHEN j.status = 'queued' THEN
+              (SELECT count(*)::int FROM judgings q WHERE q.status <> 'done' AND q.id < j.id) END AS ahead
+     FROM submissions s JOIN judgings j ON j.submission_id = s.id
+     WHERE s.id = $1 ORDER BY j.id DESC LIMIT 1`,
+    [id],
+  );
+  return rows[0];
+}
+
+/** Take the oldest job that is waiting or whose worker stopped renewing its lease. */
+export async function claim(db: pg.Pool, leaseSeconds: number) {
+  await db.query(
+    `UPDATE judgings SET status = 'done', verdict = 'judge_error', lease_until = NULL, finished_at = now()
+     WHERE status = 'running' AND lease_until < now() AND attempt >= $1`,
+    [MAX_ATTEMPTS],
+  );
+  // shortcut: every claim sends all test data, cache tests on the judge when problems reach several MB
+  const { rows } = await db.query(
+    `WITH next AS (
+       SELECT id FROM judgings
+       WHERE status = 'queued' OR (status = 'running' AND lease_until < now() AND attempt < $2)
+       ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+     ), taken AS (
+       UPDATE judgings j SET status = 'running', attempt = attempt + 1, lease_until = now() + $1 * interval '1 second'
+       FROM next WHERE j.id = next.id RETURNING j.id, j.attempt, j.submission_id
+     )
+     SELECT t.id, t.attempt, s.language, s.source, p.time_limit_ms AS "timeLimitMs", p.memory_limit_mb AS "memoryLimitMb",
+            (SELECT coalesce(json_agg(json_build_object('input', input, 'expected', expected) ORDER BY position), '[]')
+             FROM problem_tests WHERE problem_id = p.id) AS tests
+     FROM taken t JOIN submissions s ON s.id = t.submission_id JOIN problems p ON p.id = s.problem_id`,
+    [leaseSeconds, MAX_ATTEMPTS],
+  );
+  return rows[0];
+}
+
+/** False means another attempt owns the job, so this worker must drop it. */
+export async function renew(db: pg.Pool, id: string, attempt: number, leaseSeconds: number): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE judgings SET lease_until = now() + $3 * interval '1 second'
+     WHERE id = $1 AND attempt = $2 AND status = 'running'`,
+    [id, attempt, leaseSeconds],
+  );
+  return rowCount === 1;
+}
+
+/** Record the verdict once. Repeating the winning attempt's report succeeds, and any other attempt is refused. */
+export async function finish(db: pg.Pool, id: string, r: Result): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE judgings SET status = 'done', lease_until = NULL, finished_at = now(),
+            verdict = $3, failed_test = $4, cpu_ms = $5, memory_kb = $6, message = $7
+     WHERE id = $1 AND attempt = $2 AND status = 'running'`,
+    [id, r.attempt, r.verdict, r.failedTest, r.cpuMs, r.memoryKb, r.message],
+  );
+  if (rowCount === 1) return true;
+  const { rows } = await db.query(
+    `SELECT 1 FROM judgings WHERE id = $1 AND attempt = $2 AND status = 'done' AND verdict = $3`,
+    [id, r.attempt, r.verdict],
+  );
+  return rows.length === 1;
+}
