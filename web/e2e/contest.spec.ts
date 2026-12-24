@@ -64,7 +64,7 @@ test('a student joins, fails a sample for free, and solves the problem', async (
   await expect(student.locator('.letters')).toContainText('solved');
   await student.getByRole('link', { name: 'Leaderboard' }).click();
   const row = student.getByRole('row').filter({ hasText: 'Cam Contestant' });
-  await expect(row.locator('.good')).toContainText('1 wrong');
+  await expect(row.locator('.good')).toContainText('1✕');
 });
 
 test('an answer reaches everyone while they are coding', async () => {

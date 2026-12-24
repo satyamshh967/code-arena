@@ -188,11 +188,14 @@ fieldset > :is(.fields, .sides, .test) { width: 100%; }
 .letters .icon { width: 1rem; height: 1rem; color: var(--good); }
 .news { display: flex; justify-content: space-between; align-items: center; gap: 1rem; max-height: 8rem; overflow: auto; padding: 0.5rem 1rem; background: var(--select); overflow-wrap: anywhere; }
 .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
-.board { width: 100%; border-collapse: collapse; }
-.board :is(td, th) { height: 2.75rem; padding: 0.125rem 0.625rem; text-align: center; white-space: nowrap; }
+.board { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.board :is(td, th) { height: 2.75rem; padding: 0.125rem 0.375rem; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.board thead th { width: 3.5rem; }
+.board thead :is(th:nth-child(3), th:nth-child(4)) { width: 4.5rem; }
 .board thead { color: var(--muted); font-size: 0.875rem; }
 .board tbody tr { border-top: 1px solid var(--line); background: var(--surface); }
-.board :is(th[scope='row'], thead th:nth-child(2)) { width: 40%; max-width: 16rem; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.board thead th:nth-child(2) { width: auto; }
+.board :is(th[scope='row'], thead th:nth-child(2)) { text-align: left; }
 .board tbody .me { background: var(--select); }
 .board small { display: block; font-size: 0.8125rem; line-height: 1.1; }
 
@@ -220,8 +223,6 @@ fieldset > :is(.fields, .sides, .test) { width: 100%; }
   .brand { font-size: 0; }
   .top nav a { padding: 0.375rem; }
   .who button { display: none; }
-  .board :is(td, th) { padding: 0.125rem 0.375rem; }
-  .board :is(th[scope='row'], thead th:nth-child(2)) { max-width: 7.5rem; }
   .strip { padding: 0.25rem 0.75rem; }
   .strip .title { display: none; }
 }

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useData } from './api.ts';
 import { Clock, letter, useContest } from './contestData.tsx';
@@ -31,11 +31,15 @@ function useGlide(rows: Row[] | undefined) {
   return body;
 }
 
+// Plain text without hidden words, because 300 rows make thousands of cells. The key under the table explains them.
 function Result({ c }: { c: Cell }) {
-  if (c.minute !== null) return <td className="good"><b>{c.minute}</b><span className="hidden"> minutes, solved</span>{c.tries ? <small>{c.tries}<span className="hidden"> wrong</span><span aria-hidden="true">✕</span></small> : null}</td>;
-  if (c.pending) return <td className="warn"><b>?</b><span className="hidden"> waiting</span><small>{c.pending} sent</small></td>;
-  return c.tries ? <td className="bad"><small>{c.tries}<span className="hidden"> wrong</span><span aria-hidden="true">✕</span></small></td> : <td><span className="hidden">Not tried</span></td>;
+  const wrong = c.tries ? <small>{c.tries}✕</small> : null;
+  if (c.minute !== null) return <td className="good"><b>{c.minute}</b>{wrong}</td>;
+  if (c.pending) return <td className="warn"><b>?</b><small>{c.pending} sent</small></td>;
+  return <td className="bad">{wrong}</td>;
 }
+
+const TOP = 100;
 
 export default function Board() {
   const id = useParams().id!;
@@ -43,13 +47,15 @@ export default function Board() {
   const contest = useContest(id);
   const [everything, setEverything] = useState(false);
   const { data, error, reload } = useData<Data>(me ? `/contests/${encodeURIComponent(id)}/board${everything ? '?everything=1' : ''}` : null, 5);
-  const body = useGlide(data?.rows);
+  const [whole, setWhole] = useState(false);
+  const rows = useMemo(() => (whole ? data?.rows : data?.rows.filter((r, i) => i < TOP || r.id === me?.id)), [data, whole, me]);
+  const body = useGlide(rows);
   const c = contest.data;
   useTitle(c ? `Leaderboard, ${c.title}` : 'Leaderboard');
   if (!me) return <main className="page narrow"><h1>Leaderboard</h1><p>It shows people's names, so you need to sign in to see it.</p><p><Link className="button primary" to={`/signin?next=/contests/${id}/board`}>Sign in</Link></p></main>;
   if (contest.error && !c) return <LoadError error={contest.error} retry={contest.reload} />;
   if (error && !data) return <LoadError error={error} retry={reload} />;
-  if (!data || !c) return <main className="page wide"><Skeleton lines={8} /></main>;
+  if (!data || !rows || !c) return <main className="page wide"><Skeleton lines={8} /></main>;
   return (
     <main className="page wide">
       <div className="row between"><h1>Leaderboard</h1><Clock contest={c} reload={contest.reload} /></div>
@@ -62,11 +68,11 @@ export default function Board() {
       </div>
       {data.rows.length === 0 ? <p className="empty">Nobody has joined yet.</p> : (
         <div className="scroll" tabIndex={0} role="region" aria-label="Leaderboard table">
-          <table className="board">
+          <table className="board" style={{ minWidth: `${21 + data.problems.length * 3.5}rem` }}>
             <thead><tr><th scope="col">Rank</th><th scope="col">Name</th><th scope="col">Solved</th><th scope="col">Penalty</th>
               {data.problems.map((p) => <th scope="col" key={p.position} title={p.title}>{letter(p.position)}</th>)}</tr></thead>
             <tbody ref={body}>
-              {data.rows.map((r) => (
+              {rows.map((r) => (
                 <tr key={r.id} data-id={r.id} className={r.id === me.id ? 'me' : undefined}>
                   <td>{r.rank}</td><th scope="row">{r.name}{r.id === me.id ? <span className="hidden"> (you)</span> : null}</th><td><b>{r.solved}</b></td><td>{r.penalty}</td>
                   {r.cells.map((cell, i) => <Result key={i} c={cell} />)}
@@ -76,7 +82,8 @@ export default function Board() {
           </table>
         </div>
       )}
-      <p className="muted">More problems solved wins, then the lower penalty: the minute of each solved problem, plus 20 for every wrong attempt before it. Failing a sample or not compiling costs nothing.</p>
+      {!whole && rows.length < data.rows.length ? <p className="row"><button onClick={() => setWhole(true)}>Show all {data.rows.length} people</button><span className="muted">This is the top {TOP}{rows.length > TOP ? ' and you' : ''}.</span></p> : null}
+      <p className="muted">A green number is the minute a problem was solved, ✕ counts wrong attempts, and “?” is waiting for a result. More problems solved wins, then the lower penalty: the minute of each solved problem, plus 20 for every wrong attempt before it. Failing a sample or not compiling costs nothing.</p>
     </main>
   );
 }
