@@ -15,6 +15,7 @@ function Form({ loaded, reload }: { loaded: Loaded; reload: () => void }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
   const [error, setError] = useState('');
+  const [only, setOnly] = useState(false); // check, but keep it hidden
   const [check, setCheck] = useState<string | null>(null);
   const result = useVerdict(check ?? checkId);
   const checking = check !== null && result?.status !== 'done';
@@ -41,7 +42,7 @@ function Form({ loaded, reload }: { loaded: Loaded; reload: () => void }) {
 
   // The second half of "Check and publish", once the verdict is in
   const publishing = useRef(false);
-  const accepted = check !== null && result?.verdict === 'accepted';
+  const accepted = !only && check !== null && result?.verdict === 'accepted';
   useEffect(() => {
     if (!accepted || publishing.current) return;
     publishing.current = true;
@@ -99,7 +100,8 @@ function Form({ loaded, reload }: { loaded: Loaded; reload: () => void }) {
       {published ? null : (
         <div className="actions">
           <div className="row">
-            <button className="primary" disabled={locked} onClick={() => void run(async () => { await save(); setCheck((await post<{ id: string }>('check')).id); })}>Check and publish</button>
+            <button className="primary" disabled={locked} onClick={() => void run(async () => { await save(); setOnly(false); setCheck((await post<{ id: string }>('check')).id); })}>Check and publish</button>
+            <button disabled={locked} title="For a contest: students see it when the contest starts" onClick={() => void run(async () => { await save(); setOnly(true); setCheck((await post<{ id: string }>('check')).id); })}>Check only</button>
             <button disabled={locked || !dirty} onClick={() => void run(async () => { await save(); setNote('Draft saved.'); })}>Save draft</button>
           </div>
           <div role="status">

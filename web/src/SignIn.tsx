@@ -1,7 +1,7 @@
 import { type FormEvent, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { api } from './api.ts';
-import { Problem, useMe, useTitle } from './ui.tsx';
+import { Problem, SignOut, useMe, useTitle } from './ui.tsx';
 
 export default function SignIn() {
   const { user, github, reload } = useMe();
@@ -35,6 +35,7 @@ export default function SignIn() {
           {message}
           <button className="primary" disabled={busy}>Save</button>
         </form>
+        <p className="phone"><SignOut /></p>
       </main>
     );
   }

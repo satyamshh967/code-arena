@@ -1,8 +1,14 @@
 import { createContext, type ReactNode, useContext, useEffect } from 'react';
-import type { ApiError, Language, Me, Verdict } from './api.ts';
+import { api, type ApiError, type Language, type Me, type Verdict } from './api.ts';
 
 export const MeContext = createContext<Me & { reload: () => void }>({ user: null, github: false, reload() {} });
 export const useMe = () => useContext(MeContext);
+
+/** On phones the header has no room for it, so it is on the page behind the name. */
+export function SignOut() {
+  const { reload } = useMe();
+  return <button className="quiet" onClick={() => void api('/auth/signout', 'POST').then(reload, reload)}>Sign out</button>;
+}
 
 export const LANGUAGES: Record<Language, string> = { python: 'Python 3', cpp: 'C++', java: 'Java', javascript: 'JavaScript' };
 

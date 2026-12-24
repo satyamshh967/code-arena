@@ -4,10 +4,10 @@ import './styles.css';
 import { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createBrowserRouter, Link, NavLink, Outlet, RouterProvider, useLocation, useNavigate, useRouteError } from 'react-router';
-import { api, type Me, useData } from './api.ts';
+import { type Me, useData } from './api.ts';
 import Problems from './Problems.tsx';
 import SignIn from './SignIn.tsx';
-import { LoadError, MeContext, Skeleton, useTitle } from './ui.tsx';
+import { LoadError, MeContext, SignOut, Skeleton, useTitle } from './ui.tsx';
 
 function Offline() {
   const [online, setOnline] = useState(navigator.onLine);
@@ -39,13 +39,14 @@ function Layout() {
         <Link className="brand" to="/"><img src="/icon.svg" alt="" width="24" height="24" />CodeArena</Link>
         <nav aria-label="Main">
           <NavLink to="/" end>Problems</NavLink>
+          <NavLink to="/contests">Contests</NavLink>
           {user?.role === 'organiser' ? <NavLink to="/people">People</NavLink> : null}
         </nav>
         <div className="who">
           {!data ? null : user ? (
             <>
               <Link to="/signin" className="name" title="Change your name">{user.name ?? 'Add your name'}</Link>
-              <button className="quiet" onClick={() => void api('/auth/signout', 'POST').then(reload, reload)}>Sign out</button>
+              <SignOut />
             </>
           ) : pathname === '/signin' ? null : <Link className="button" to={`/signin?next=${encodeURIComponent(pathname)}`}>Sign in</Link>}
         </div>
@@ -75,6 +76,12 @@ const router = createBrowserRouter([{
     { path: '/signin', Component: SignIn },
     { path: '/problems/:slug', lazy: page(() => import('./Solve.tsx')) },
     { path: '/problems/:slug/edit', lazy: page(() => import('./EditProblem.tsx')) },
+    { path: '/contests', lazy: page(() => import('./Contests.tsx')) },
+    { path: '/contests/new', lazy: page(() => import('./EditContest.tsx')) },
+    { path: '/contests/:id', lazy: page(() => import('./Contest.tsx')) },
+    { path: '/contests/:id/edit', lazy: page(() => import('./EditContest.tsx')) },
+    { path: '/contests/:id/board', lazy: page(() => import('./Board.tsx')) },
+    { path: '/contests/:id/problems/:letter', lazy: page(() => import('./SolveContest.tsx')) },
     { path: '/people', lazy: page(() => import('./People.tsx')) },
     { path: '*', Component: NotFound },
   ],
