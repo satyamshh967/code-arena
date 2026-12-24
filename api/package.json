@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node src/index.ts",
     "types": "tsc",
-    "test": "node --test test/api.test.ts",
+    "test": "node --test test/standings.test.ts test/api.test.ts",
     "test:crash": "node --test test/crash.test.ts"
   },
   "dependencies": {

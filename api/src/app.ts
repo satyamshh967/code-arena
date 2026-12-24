@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { type AuthConfig, authRoutes, loadUser } from './auth.ts';
 import { body, HttpError, Id, limiter, requireUser, userOf } from './http.ts';
 import { claim, finish, getSubmission, listSubmissions, NewSubmission, renew, Result, submit } from './judging.ts';
+import { contestRoutes } from './contests.ts';
 import { problemRoutes } from './problems.ts';
 
 export type Config = AuthConfig & { judgeToken: string; leaseSeconds: number; webDir?: string | undefined };
@@ -84,6 +85,8 @@ export function createApp(db: pg.Pool, config: Config) {
   app.use('/api/problems', (req, res, next) => (req.method === 'GET' ? next() : requireUser('setter', 'organiser')(req, res, next)),
     body('5mb'), problemRoutes(db));
 
+  app.use('/api/contests', (req, res, next) => (req.method === 'GET' ? next() : requireUser()(req, res, next)), body('300kb'), contestRoutes(db));
+
   const perUser = limiter(20, 1);
   const submissions = express.Router().use(requireUser(), body('300kb'));
   submissions.post('/', async (req, res) => {
@@ -93,12 +96,16 @@ export function createApp(db: pg.Pool, config: Config) {
     const result = await submit(db, userOf(res).id, key, submission);
     if (result === 'busy') throw new HttpError(429, 'STILL_JUDGING', 'Wait for the verdicts of your last submissions first');
     if (result === 'unknown_problem') throw new HttpError(404, 'NOT_FOUND', 'No such problem');
+    if (result === 'closed') {
+      throw new HttpError(409, 'CLOSED', submission.contest ? 'This contest is not running, or you cannot take part in it'
+        : 'This problem is part of a running contest. You can practise it when the contest is over.');
+    }
     if (result === 'key_reused') throw new HttpError(422, 'IDEMPOTENCY_KEY_REUSED', 'This key was used for a different submission');
     res.status(202).json(result);
   });
   submissions.get('/', async (req, res) => {
-    const { problem, before } = z.object({ problem: z.string().max(100), before: Id.optional() }).parse(req.query);
-    res.json({ submissions: await listSubmissions(db, userOf(res).id, problem, before) });
+    const { problem, contest, before } = z.object({ problem: z.string().max(100), contest: Id.optional(), before: Id.optional() }).parse(req.query);
+    res.json({ submissions: await listSubmissions(db, userOf(res).id, problem, contest, before) });
   });
   submissions.get('/:id', async (req, res) => {
     const submission = await getSubmission(db, userOf(res), Id.parse(req.params.id));
