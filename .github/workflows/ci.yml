@@ -168,3 +168,20 @@ jobs:
           npm ci
           go build -C ../judge -race -o /tmp/judge-worker ./worker
           JUDGE_BIN=/tmp/judge-worker npm run test:crash
+      - name: The README instructions for the judge
+        run: |
+          sh setup.sh
+          docker compose up -d --build --wait --wait-timeout 120
+          docker compose exec -T db psql -qU postgres < load/seed.sql
+          sh judge/run.sh > judge.log 2>&1 &
+          . ./.env
+          api() { curl -fsS "http://localhost:4000/api/submissions$1" -H "Authorization: Bearer $API_TOKEN" "${@:2}"; }
+          id=$(api "" -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" -H 'Content-Type: application/json' \
+            -d '{"problem":"sum","language":"python","source":"print(sum(map(int, input().split())))"}' | jq -r .id)
+          for _ in $(seq 60); do
+            result=$(api "/$id")
+            [ "$(jq -r .status <<<"$result")" = done ] && break
+            sleep 1
+          done
+          echo "$result"
+          test "$(jq -r .verdict <<<"$result")" = accepted || { cat judge.log; exit 1; }
