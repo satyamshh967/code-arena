@@ -1,13 +1,14 @@
 import type pg from 'pg';
 import { z } from 'zod';
+import { transaction } from './db.ts';
 import { Id, Language, text, type User } from './http.ts';
 
 /** After this many attempts the judge itself is failing, so stop instead of looping for ever. */
 const MAX_ATTEMPTS = 3;
 /** The queue is first come, first served, so one person may not fill it. */
-const MAX_UNFINISHED = 3;
+export const MAX_UNFINISHED = 3;
 /** More in a contest, where people send several problems in the last minute. */
-const MAX_UNFINISHED_IN_CONTEST = 10;
+const MAX_UNFINISHED_IN_CONTEST = 5;
 
 export const NewSubmission = z.strictObject({
   problem: z.string().min(1).max(100),
@@ -42,8 +43,10 @@ const OPEN = `CASE WHEN $7::bigint IS NULL THEN p.published AND NOT EXISTS (
 export type Submitted = { id: string } | 'unknown_problem' | 'closed' | 'key_reused' | 'busy';
 
 /** Save and queue in one statement, so a crash cannot leave a submission that is never judged, and one clock decides if it is in time. */
-export async function submit(db: pg.Pool, userId: string, key: string, s: NewSubmission): Promise<Submitted> {
+export const submit = (pool: pg.Pool, userId: string, key: string, s: NewSubmission): Promise<Submitted> => transaction(pool, async (db) => {
   const contest = s.contest ?? null;
+  // One at a time for each person, or many requests at once would all count the same unfinished ones
+  await db.query('SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId]);
   const created = await db.query<{ id: string }>(
     `WITH s AS (
        INSERT INTO submissions (idempotency_key, problem_id, language, source, user_id, contest_id)
@@ -64,12 +67,14 @@ export async function submit(db: pg.Pool, userId: string, key: string, s: NewSub
     [key, s.problem, s.language, s.source, userId, contest],
   );
   if (rows[0]) return rows[0].same ? { id: rows[0].id } : 'key_reused';
-  const { rows: [p] } = await db.query<{ open: boolean; known: boolean }>(
-    `SELECT ${OPEN.replaceAll('$7', '$3').replaceAll('$5', '$2')} AS open, (p.published OR $3 IS NOT NULL) AS known FROM problems p WHERE p.slug = $1`,
+  const { rows: [p] } = await db.query<{ open: boolean; published: boolean }>(
+    `SELECT ${OPEN.replaceAll('$7', '$3').replaceAll('$5', '$2')} AS open, p.published FROM problems p WHERE p.slug = $1`,
     [s.problem, userId, contest],
   );
-  return !p?.known ? 'unknown_problem' : p.open ? 'busy' : 'closed';
-}
+  if (p?.open) return 'busy';
+  // In a contest the answer never tells whether a hidden problem exists
+  return contest || p?.published ? 'closed' : 'unknown_problem';
+});
 
 /** A submission and its verdict, for the person who submitted, or anyone who may edit the problem it checks. `ahead` tells someone waiting that the queue is moving. */
 export async function getSubmission(db: pg.Pool, user: User, id: string) {
@@ -112,13 +117,14 @@ export async function claim(db: pg.Pool, leaseSeconds: number) {
        WHERE status = 'queued' OR (status = 'running' AND lease_until < now() AND attempt < $2)
        ORDER BY priority, id LIMIT 1 FOR UPDATE SKIP LOCKED
      ), taken AS (
-       UPDATE judgings j SET status = 'running', attempt = attempt + 1, lease_until = now() + $1 * interval '1 second'
-       FROM next WHERE j.id = next.id RETURNING j.id, j.attempt, j.submission_id
+       UPDATE judgings j SET status = 'running', attempt = attempt + 1, lease_until = now() + $1 * interval '1 second',
+         samples = (SELECT count(*) FROM problem_tests t JOIN submissions s ON s.problem_id = t.problem_id WHERE s.id = j.submission_id AND t.sample)
+       FROM next WHERE j.id = next.id RETURNING j.id, j.attempt, j.submission_id, j.samples
      )
      SELECT t.id, t.attempt, s.language, s.source, p.time_limit_ms AS "timeLimitMs", p.memory_limit_mb AS "memoryLimitMb",
             (SELECT coalesce(json_agg(json_build_object('input', input, 'expected', expected) ORDER BY position), '[]')
              FROM problem_tests WHERE problem_id = p.id) AS tests,
-            (SELECT count(*)::int FROM problem_tests WHERE problem_id = p.id AND sample) AS samples
+            t.samples
      FROM taken t JOIN submissions s ON s.id = t.submission_id JOIN problems p ON p.id = s.problem_id`,
     [leaseSeconds, MAX_ATTEMPTS],
   );

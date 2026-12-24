@@ -24,7 +24,7 @@ const post = (path: string, token: string, body: unknown) =>
   fetch(base + path, { method: 'POST', headers: auth(token), body: JSON.stringify(body) });
 let student = ''; // a session cookie
 const as = (cookie: string, method: string, path: string, body?: unknown, headers = {}) =>
-  fetch(base + path, { method, redirect: 'manual', headers: { Cookie: cookie, 'Content-Type': 'application/json', ...headers }, body: body === undefined ? null : JSON.stringify(body) });
+  fetch(base + path, { method, redirect: 'manual', headers: { Cookie: cookie, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID(), ...headers }, body: body === undefined ? null : JSON.stringify(body) });
 const submit = (body: unknown = sum, key: string = randomUUID(), who = student) =>
   as(who, 'POST', '/api/submissions', body, { 'Idempotency-Key': key });
 const mails: { to: string; code: string }[] = [];
@@ -505,7 +505,7 @@ test('the server decides when a contest ends, and a retry still finds what was s
   assert.deepEqual(await json(submit(entry, key)), sent);
   assert.equal(await codeOf(await submit(entry)), 'CLOSED');
   assert.equal((await db.query('SELECT 1 FROM submissions WHERE contest_id = $1', [id])).rowCount, 1);
-  assert.equal(await codeOf(await as(student, 'PUT', `${url}/problems/1/draft`, { language: 'python', source: 'x' })), 'NOT_RUNNING');
+  assert.equal(await codeOf(await as(student, 'PUT', `${url}/drafts`, { problem: 'hidden', language: 'python', source: 'x' })), 'NOT_RUNNING');
   assert.equal(await codeOf(await as(await signIn(`${randomUUID()}@college.test`), 'POST', `${url}/register`)), 'OVER');
 });
 
@@ -592,7 +592,7 @@ test('a draft moves to another computer and stays private', async () => {
   await as(other, 'PATCH', '/api/me', { name: 'Ben' });
   await as(other, 'POST', `${url}/register`);
   for (const source of ['first', 'second']) {
-    assert.equal((await as(student, 'PUT', `${url}/problems/1/draft`, { language: 'cpp', source })).status, 204);
+    assert.equal((await as(student, 'PUT', `${url}/drafts`, { problem: 'hidden', language: 'cpp', source })).status, 204);
   }
   assert.deepEqual((await json(as(student, 'GET', `${url}/problems/1`))).drafts, { cpp: 'second' });
   assert.deepEqual((await json(as(other, 'GET', `${url}/problems/1`))).drafts, {});
@@ -602,7 +602,8 @@ test('questions are private until an organiser shares the answer', async () => {
   const { id, url, boss } = await contest();
   const other = await signIn(`${randomUUID()}@college.test`);
   await shift(id, -5, 60);
-  for (let i = 0; i < 2; i++) assert.equal((await as(student, 'POST', `${url}/questions`, { text: 'Is zero allowed?', position: 1 })).status, 204);
+  const key = { 'Idempotency-Key': randomUUID() };
+  await Promise.all([1, 2, 3].map(async () => assert.equal((await as(student, 'POST', `${url}/questions`, { text: 'Is zero allowed?', position: 1 }, key)).status, 204)));
   assert.equal(await codeOf(await as(other, 'POST', `${url}/questions`, { text: 'Hi', position: null })), 'NOT_OPEN');
   const seen = async (who: string) => (await json(as(who, 'GET', url))).questions;
   assert.equal((await seen(other)).length, 0);
@@ -645,4 +646,73 @@ test('results open safely in a spreadsheet', async () => {
   assert.equal((await as(student, 'GET', `${url}/results.csv`)).status, 403);
   const csv = await (await as(boss, 'GET', `${url}/results.csv`)).text();
   assert.match(csv, /"1","'=1\+1,""x""","[^"]+@college\.test","0","0","","0"\r\n$/);
+});
+
+test('extending a frozen contest keeps hidden results hidden', async () => {
+  const { id, url, boss, entry } = await contest({ freezeMinutes: 30 });
+  await shift(id, -60, 10); // frozen for 20 minutes
+  await submit(entry);
+  await judge('accepted');
+  const { startsAt } = await json(as(boss, 'GET', url));
+  const endsAt = new Date(Date.now() + HOUR).toISOString();
+  assert.equal((await as(boss, 'PUT', url, contestBody({ startsAt, endsAt, freezeMinutes: 30 }))).status, 204);
+  const board = await json(as(student, 'GET', `${url}/board`));
+  assert.deepEqual([board.frozen, board.rows[0].solved], [true, 0]);
+});
+
+test('a problem cannot be in two contests that have not ended', async () => {
+  const { id, boss } = await contest();
+  assert.equal(await codeOf(await as(boss, 'POST', '/api/contests', contestBody())), 'IN_ANOTHER_CONTEST');
+  await shift(id, -60, -1);
+  const key = { 'Idempotency-Key': randomUUID() };
+  const [a, b] = await Promise.all([1, 2].map(() => json(as(boss, 'POST', '/api/contests', contestBody(), key))));
+  assert.ok(a.id && a.id === b.id, 'a retry creates one contest');
+  assert.equal(await count('contests'), 2);
+});
+
+test('making a test a sample later does not change old penalties', async () => {
+  const { id, url, entry } = await contest();
+  await shift(id, -5, 60);
+  await submit(entry);
+  await judge('wrong_answer', 2);
+  await db.query('UPDATE problem_tests SET sample = true');
+  assert.equal((await json(as(student, 'GET', url))).problems[0].tries, 1);
+});
+
+test('final results wait for every verdict, and a failed rejudge is reported', async () => {
+  const { id, url, boss, entry } = await contest({ freezeMinutes: 5 });
+  await shift(id, -5, 60);
+  await submit(entry);
+  await judge('wrong_answer', 2);
+  await shift(id, -60, -1);
+  await as(boss, 'POST', `${url}/problems/1/rejudge`);
+  assert.equal(await codeOf(await as(boss, 'POST', `${url}/reveal`)), 'STILL_JUDGING');
+  assert.equal(await codeOf(await as(boss, 'GET', `${url}/results.csv`)), 'STILL_JUDGING');
+  await judge('judge_error');
+  assert.equal((await json(as(boss, 'GET', url))).failed, 1);
+  assert.equal((await json(as(student, 'GET', url))).failed, undefined);
+  assert.equal((await as(boss, 'POST', `${url}/reveal`)).status, 204);
+});
+
+test('nobody can flood the judge with parallel submissions, checks or a problem without tests', async () => {
+  const { id, boss, entry } = await contest();
+  const source = { title: 'T', statement: 'S', timeLimitMs: 1000, memoryLimitMb: 128, referenceLanguage: 'python', referenceSource: 'x' };
+  const put = (tests: object[]) => as(boss, 'PUT', '/api/problems/hidden', { ...source, tests });
+  assert.equal(await codeOf(await put([])), 'IN_CONTEST');
+  const checks: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    await put([{ input: '1', expected: '1', sample: true }]);
+    checks.push((await as(boss, 'POST', '/api/problems/hidden/check')).status);
+  }
+  assert.deepEqual(checks, [202, 202, 202, 429]);
+  await shift(id, -5, 60);
+  const sent = await Promise.all(Array.from({ length: 15 }, () => submit(entry)));
+  assert.equal(sent.filter((r) => r.status === 202).length, 5);
+});
+
+test('a contest submission does not tell whether a hidden problem exists', async () => {
+  const { id, entry } = await contest({ problems: [] });
+  await shift(id, -5, 60);
+  assert.equal(await codeOf(await submit(entry)), 'CLOSED');
+  assert.equal(await codeOf(await submit({ ...entry, problem: 'nope' })), 'CLOSED');
 });

@@ -193,4 +193,6 @@ One section per phase: the choice, the alternatives, why, and what would break a
   judge failure never replaces a real verdict.
 - **Alternatives:** reset submissions to "waiting".
 - **Why:** resetting would make people lose solved problems on the leaderboard for minutes.
+- **Guard:** final results cannot be revealed or downloaded while anything is still being judged. Each judging
+  remembers how many samples there were, so editing a problem later cannot change an old penalty.
 - **At 100x:** nothing changes.

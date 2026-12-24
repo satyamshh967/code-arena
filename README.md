@@ -110,6 +110,9 @@ The two halves are not connected yet. See the target design in [docs/PLAN.md](do
 - One person can ask for 300 sign-in codes an hour, enough to use up a small mail account or to block email
   sign-in for others on the same network. GitHub sign-in still works. Before a real contest, limit sign-in to
   the college's email addresses.
+- In a contest, one person can have 5 submissions waiting. A few people with very slow programs can still make
+  others wait longer.
+- A contest cannot use a problem that is in another unfinished contest. Problems of a finished contest are public.
 - Rate limits are counted in memory, so only one API server can run.
 - A program's reported time and memory can leak small hints about a hidden test.
 - When a sample crashes, you see the verdict but not the error text.

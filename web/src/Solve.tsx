@@ -1,7 +1,7 @@
 import { type KeyboardEvent, lazy, type PointerEvent, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Statement } from './Statement.tsx';
 import { Link, useParams } from 'react-router';
-import { api, ApiError, type Language, type Problem as ProblemData, type Sample, store, type Submission, type SubmissionDetail, useData } from './api.ts';
+import { api, ApiError, type Language, type Problem as ProblemData, type Sample, store, type Submission, type SubmissionDetail, useAttempt, useData } from './api.ts';
 import { useVerdict, waiting } from './judging.ts';
 import { LANGUAGES, LoadError, Problem, Skeleton, useMe, useTitle, VerdictLabel } from './ui.tsx';
 
@@ -117,18 +117,15 @@ export function Workspace({ problem, contest }: { problem: ProblemData; contest?
     contest?.judged();
   }
 
-  // One key for one piece of code: trying again after a lost connection cannot submit it twice
-  const attempt = useRef({ code: '', key: '' });
+  const attempt = useAttempt();
   async function submit() {
     if (sending || !user) return;
     const source = code.current;
-    const wanted = `${language}\n${source}`;
-    if (attempt.current.code !== wanted) attempt.current = { code: wanted, key: crypto.randomUUID() };
     setSending(true);
     setError('');
     try {
-      setId((await api<{ id: string }>('/submissions', 'POST', { problem: slug, language, source, contest: contest?.id }, { 'Idempotency-Key': attempt.current.key })).id);
-      attempt.current = { code: '', key: '' };
+      setId((await api<{ id: string }>('/submissions', 'POST', { problem: slug, language, source, contest: contest?.id }, attempt.headers(`${language}\n${source}`))).id);
+      attempt.done();
       setTab('code');
     } catch (err) {
       setError(err instanceof ApiError && err.status === 401 ? 'You were signed out. Sign in again: your code is saved in this browser.' : (err as Error).message);
@@ -214,28 +211,29 @@ function CodeBox({ draft, language, initial, code, submit, save }: {
 
 /** Sends the code to the server a few seconds after typing, and keeps trying while there is no connection. */
 function useSync(draft: string, language: Language, save: InContest['save'] | undefined) {
-  const latest = useRef({ text: '', sent: true, save });
+  const latest = useRef({ text: '', sent: true, busy: false, save });
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => { latest.current.save = save; });
   const send = useCallback(async () => {
-    const { text, save } = latest.current;
-    if (latest.current.sent || !save) return;
+    timer.current = undefined;
+    const { text, busy, save } = latest.current;
+    if (latest.current.sent || busy || !save) return;
+    latest.current.busy = true; // one at a time, so an older text cannot arrive last
     try {
       await save(language, text);
       if (latest.current.text === text) { latest.current.sent = true; store.set(`${draft}:unsent`, ''); }
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) return; // the contest is over
-    }
-    if (!latest.current.sent) { clearTimeout(timer.current); timer.current = setTimeout(() => void send(), 3000); }
+      if (err instanceof ApiError && [401, 409].includes(err.status)) return; // signed out, or the contest is over
+    } finally { latest.current.busy = false; }
+    if (!latest.current.sent) timer.current ??= setTimeout(() => void send(), 3000);
   }, [draft, language]);
   useEffect(() => () => { clearTimeout(timer.current); void send(); }, [send]);
   return (text: string) => {
     if (!latest.current.save) return;
-    const waiting = !latest.current.sent;
     latest.current.text = text;
     latest.current.sent = false;
     store.set(`${draft}:unsent`, '1');
-    if (!waiting) timer.current = setTimeout(() => void send(), 3000);
+    timer.current ??= setTimeout(() => void send(), 3000);
   };
 }
 

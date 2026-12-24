@@ -10,7 +10,7 @@ export type ContestProblem = {
 };
 export type Contest = {
   id: string; title: string; description: string; startsAt: string; endsAt: string; freezeMinutes: number; revealed: boolean; now: string;
-  phase: 'before' | 'running' | 'over'; frozen: boolean; registered: boolean; people: number; canManage: boolean;
+  phase: 'before' | 'running' | 'over'; frozen: boolean; registered: boolean; people: number; canManage: boolean; failed?: number;
   questions: Question[]; problems: ContestProblem[] | null;
 };
 

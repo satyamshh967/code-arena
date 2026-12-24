@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 export type Role = 'student' | 'setter' | 'organiser';
 export type User = { id: string; email: string; name: string | null; role: Role };
@@ -75,8 +75,28 @@ export function useData<T>(path: string | null, every?: number) {
   return { data: shown.data, error: shown.error, reload };
 }
 
+/** One key for one piece of content: trying again after a lost connection cannot send it twice. Call `done` when it arrived. */
+export function useAttempt() {
+  const last = useRef({ content: '', key: '' });
+  return {
+    headers(content: string) {
+      if (last.current.content !== content || !last.current.key) last.current = { content, key: crypto.randomUUID() };
+      return { 'Idempotency-Key': last.current.key };
+    },
+    done() { last.current = { content: '', key: '' }; },
+  };
+}
+
 // Private windows can refuse storage. The page must still work.
 export const store = {
   get(key: string) { try { return localStorage.getItem(key); } catch { return null; } },
   set(key: string, value: string) { try { localStorage.setItem(key, value); } catch { /* not kept */ } },
+  /** Contest code must not wait for the next person at a shared computer. What never reached the server stays. */
+  clearContests() {
+    try {
+      for (const key of Object.keys(localStorage)) {
+        if (/^draft:\d+:\d+:/.test(key) && !key.endsWith(':unsent') && !localStorage.getItem(`${key}:unsent`)) localStorage.removeItem(key);
+      }
+    } catch { /* nothing was kept */ }
+  },
 };

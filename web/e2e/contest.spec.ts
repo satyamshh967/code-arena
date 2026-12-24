@@ -85,7 +85,7 @@ test('the code follows a student to another computer, even after a lost connecti
   await student.context().setOffline(true);
   await write(student, 'Your code', '# written while offline');
   await student.waitForTimeout(3500); // the first save fails
-  const saved = student.waitForResponse((r) => r.url().endsWith('/draft') && r.status() === 204);
+  const saved = student.waitForResponse((r) => r.url().endsWith('/drafts') && r.status() === 204);
   await student.context().setOffline(false);
   await saved;
   // Only the sign-in moves, not what the first browser stored
@@ -109,4 +109,12 @@ test('the end closes the contest on its own', async () => {
   await endIn(14); // the page asks the server every ten seconds, so it learns the new end in time
   await expect(student.getByText('Contest over')).toBeVisible({ timeout: 30_000 });
   await expect(student.getByText('You cannot submit now')).toBeVisible();
+});
+
+test('signing out leaves no contest code on a shared computer', async () => {
+  const drafts = () => student.evaluate(() => Object.keys(localStorage).filter((k) => /^draft:\d+:\d+:.*python$/.test(k)).length);
+  expect(await drafts()).toBe(1);
+  await student.getByRole('button', { name: 'Sign out' }).click();
+  await expect(student.getByRole('link', { name: 'Sign in' })).toBeVisible();
+  expect(await drafts()).toBe(0);
 });

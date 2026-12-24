@@ -56,7 +56,7 @@ export default function () {
   while (Date.now() - start < last) {
     get(contest, 'contest');
     get(`${contest}/board`, 'board');
-    http.put(`${contest}/problems/1/draft`, JSON.stringify({ language, source: `${right[language]}\n${Date.now()}` }), { headers, tags: { name: 'draft', expected: 'yes' } });
+    http.put(`${contest}/drafts`, JSON.stringify({ problem: 'sum', language, source: `${right[language]}\n${Date.now()}` }), { headers, tags: { name: 'draft', expected: 'yes' } });
     sleep(Math.max(0, Math.min(5 + Math.random() * 2, (last - (Date.now() - start)) / 1000)));
   }
 

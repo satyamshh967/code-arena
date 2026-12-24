@@ -2,7 +2,7 @@ import express, { type Response } from 'express';
 import type pg from 'pg';
 import { z } from 'zod';
 import { transaction } from './db.ts';
-import { HttpError, Id, Language, limiter, Page, PAGE_SIZE, requireUser, text, type User, userOf } from './http.ts';
+import { HttpError, Id, Key, Language, limiter, Page, PAGE_SIZE, requireUser, text, type User, userOf } from './http.ts';
 import { CURRENT } from './judging.ts';
 import { CHECKED, shownProblem } from './problems.ts';
 import { type Attempt, standings } from './standings.ts';
@@ -56,7 +56,8 @@ export function contestRoutes(db: pg.Pool) {
   /** Every attempt in a contest, or those of one person. */
   const attemptsOf = async (id: string, userId: string | null = null) => (await db.query<Attempt>(
     `SELECT s.user_id AS "userId", cp.position, floor(extract(epoch FROM s.created_at - c.starts_at) / 60)::int AS minute, j.verdict,
-            coalesce(j.failed_test <= (SELECT count(*) FROM problem_tests WHERE problem_id = s.problem_id AND sample), false) AS "onSample",
+            coalesce(j.failed_test <= j.samples, false) AS "onSample",
+            EXISTS (SELECT 1 FROM judgings WHERE submission_id = s.id AND status <> 'done') AS unfinished,
             s.created_at >= c.ends_at - c.freeze_minutes * interval '1 minute' AS late
      FROM contests c JOIN submissions s ON s.contest_id = c.id
      JOIN contest_problems cp ON cp.contest_id = c.id AND cp.problem_id = s.problem_id ${CURRENT}
@@ -76,7 +77,7 @@ export function contestRoutes(db: pg.Pool) {
     for (const [k, b] of boards) if (b.until <= Date.now()) boards.delete(k);
     const body = Promise.all([peopleOf(id), attemptsOf(id), problemsOf(id)]).then(([people, attempts, problems]) => JSON.stringify({
       frozen: hideLate,
-      judging: attempts.filter((a) => a.verdict === null && !(hideLate && a.late)).length,
+      judging: attempts.filter((a) => a.unfinished && !(hideLate && a.late)).length,
       problems: problems.map(({ position, title }) => ({ position, title })),
       rows: standings(people, attempts, problems.length, hideLate),
     }));
@@ -99,7 +100,7 @@ export function contestRoutes(db: pg.Pool) {
   router.get('/:id', async (req, res) => {
     const c = await find(req, res);
     const user = res.locals.user as User | undefined;
-    const [problems, attempts, questions] = await Promise.all([
+    const [problems, attempts, questions, failed] = await Promise.all([
       seesProblems(c, res) ? problemsOf(c.id) : null,
       user && c.registered ? attemptsOf(c.id, user.id) : [],
       db.query(
@@ -110,10 +111,14 @@ export function contestRoutes(db: pg.Pool) {
          WHERE q.contest_id = $1 AND ($3 OR q.user_id = $2 OR (q.public AND ($4 OR q.problem_id IS NULL))) ORDER BY q.id DESC LIMIT 200`,
         [c.id, user?.id ?? null, manages(res), seesProblems(c, res)],
       ).then((r) => r.rows),
+      // After a failed rejudge the old verdict still counts, so the organiser has to hear about it
+      manages(res) ? db.query(
+        `SELECT count(*)::int AS n FROM submissions s WHERE contest_id = $1 AND
+           (SELECT verdict FROM judgings WHERE submission_id = s.id ORDER BY id DESC LIMIT 1) = 'judge_error'`, [c.id]).then((r) => r.rows[0].n as number) : undefined,
     ]);
     const mine = standings([{ id: user?.id ?? '', name: '' }], attempts, problems?.length ?? 0, false)[0]!.cells;
     res.json({
-      ...c, canManage: manages(res), questions,
+      ...c, canManage: manages(res), questions, failed,
       problems: problems?.map((p, i) => ({ ...p, checked: manages(res) ? p.checked : undefined, ...mine[i] })) ?? null,
     });
   });
@@ -133,15 +138,16 @@ export function contestRoutes(db: pg.Pool) {
     res.json({ ...problem, drafts: Object.fromEntries(drafts.rows.map((d) => [d.language, d.source])) });
   });
 
-  router.put('/:id/problems/:position/draft', requireUser(), async (req, res) => {
-    const { language, source } = z.strictObject({ language: Language, source: text(65_536) }).parse(req.body);
+  // By the problem's name, because an organiser may change the order while someone types
+  router.put('/:id/drafts', requireUser(), async (req, res) => {
+    const { problem, language, source } = z.strictObject({ problem: z.string().max(100), language: Language, source: text(65_536) }).parse(req.body);
     const { rowCount } = await db.query(
       `INSERT INTO drafts SELECT c.id, r.user_id, cp.problem_id, $4, $5
        FROM contests c JOIN registrations r ON r.contest_id = c.id AND r.user_id = $2
-       JOIN contest_problems cp ON cp.contest_id = c.id AND cp.position = $3
-       WHERE c.id = $1 AND now() >= c.starts_at AND now() < c.ends_at
+       JOIN contest_problems cp ON cp.contest_id = c.id JOIN problems p ON p.id = cp.problem_id
+       WHERE c.id = $1 AND p.slug = $3 AND now() >= c.starts_at AND now() < c.ends_at
        ON CONFLICT (contest_id, user_id, problem_id, language) DO UPDATE SET source = excluded.source`,
-      [Id.parse(req.params.id), userOf(res).id, Position.parse(req.params.position), language, source],
+      [Id.parse(req.params.id), userOf(res).id, problem, language, source],
     );
     if (!rowCount) throw new HttpError(409, 'NOT_RUNNING', 'The contest is not running, or you have not joined it');
     res.sendStatus(204);
@@ -168,18 +174,18 @@ export function contestRoutes(db: pg.Pool) {
   const perPerson = limiter(10, 10);
   router.post('/:id/questions', requireUser(), async (req, res) => {
     const q = z.strictObject({ text: text(1000).trim().min(1), position: Position.nullable() }).parse(req.body);
+    const key = Key.parse(req.get('idempotency-key'));
     const c = await find(req, res);
     const announcement = manages(res);
     if (!announcement && (!c.registered || c.phase === 'over')) throw new HttpError(403, 'NOT_OPEN', 'Only people in a contest can ask, until it ends');
     if (!announcement) perPerson(userOf(res).id);
     const problem = seesProblems(c, res) ? q.position : null;
-    // The same words from the same person are a repeated click or a retry
     await db.query(
-      `INSERT INTO questions (contest_id, user_id, problem_id, question, answer, answered_at, public)
+      `INSERT INTO questions (contest_id, user_id, problem_id, question, answer, answered_at, public, idempotency_key)
        SELECT $1, $2, (SELECT problem_id FROM contest_problems WHERE contest_id = $1 AND position = $3),
-              CASE WHEN $5 THEN NULL ELSE $4 END, CASE WHEN $5 THEN $4 END, CASE WHEN $5 THEN now() END, $5
-       WHERE NOT EXISTS (SELECT 1 FROM questions WHERE contest_id = $1 AND user_id = $2 AND coalesce(question, answer) = $4)`,
-      [c.id, userOf(res).id, problem, q.text, announcement],
+              CASE WHEN $5 THEN NULL ELSE $4 END, CASE WHEN $5 THEN $4 END, CASE WHEN $5 THEN now() END, $5, $6
+       ON CONFLICT (user_id, idempotency_key) DO NOTHING`,
+      [c.id, userOf(res).id, problem, q.text, announcement, key],
     );
     res.sendStatus(204);
   });
@@ -192,28 +198,38 @@ export function contestRoutes(db: pg.Pool) {
   });
 
   /** Creates a contest, or changes one when `id` is given. */
-  const save = (id: string | null, input: unknown) => {
+  const save = (id: string | null, input: unknown, key?: string) => {
     const c = Contest.parse(input);
     return transaction(db, async (q) => {
-      const old = id === null ? null : (await q.query('SELECT *, now() >= starts_at AS started FROM contests WHERE id = $1 FOR UPDATE', [id])).rows[0];
+      const old = id === null ? null : (await q.query(
+        `SELECT *, now() >= starts_at AS started, ends_at - freeze_minutes * interval '1 minute' AS freezes_at,
+                freeze_minutes > 0 AND NOT revealed AND now() >= ends_at - freeze_minutes * interval '1 minute' AS frozen
+         FROM contests WHERE id = $1 FOR UPDATE`, [id])).rows[0];
       if (id !== null && !old) throw notFound();
       if (!old && Date.parse(c.endsAt) <= Date.now()) throw new HttpError(422, 'IN_THE_PAST', 'The contest would already be over');
       if (old?.started && old.starts_at.getTime() !== Date.parse(c.startsAt)) {
         throw new HttpError(409, 'STARTED', 'The contest has started, so its start cannot change');
       }
-      const values = [c.title, c.description, c.startsAt, c.endsAt, c.freezeMinutes];
+      // Extending a frozen contest must not move the freeze forward, or hidden results would show. 0 still ends it.
+      const freeze = old?.frozen && c.freezeMinutes
+        ? Math.max(c.freezeMinutes, Math.ceil((Date.parse(c.endsAt) - old.freezes_at.getTime()) / 60_000)) : c.freezeMinutes;
+      const values = [c.title, c.description, c.startsAt, c.endsAt, freeze];
       const { rows: [saved] } = old
         ? await q.query('UPDATE contests SET title = $2, description = $3, starts_at = $4, ends_at = $5, freeze_minutes = $6 WHERE id = $1 RETURNING id', [id, ...values])
-        : await q.query('INSERT INTO contests (title, description, starts_at, ends_at, freeze_minutes) VALUES ($1, $2, $3, $4, $5) RETURNING id', values);
+        : await q.query('INSERT INTO contests (title, description, starts_at, ends_at, freeze_minutes, idempotency_key) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (idempotency_key) DO NOTHING RETURNING id', [...values, key]);
+      if (!saved) return (await q.query('SELECT id FROM contests WHERE idempotency_key = $1', [key])).rows[0].id as string; // a retry
 
       // A problem that is already in the contest may be under repair, so only a new one must be ready
-      const { rows: problems } = await q.query<{ id: string; slug: string; ready: boolean }>(
-        `SELECT p.id, p.slug, (p.published OR ${CHECKED} OR EXISTS (SELECT 1 FROM contest_problems WHERE contest_id = $2 AND problem_id = p.id)) AS ready
+      const { rows: problems } = await q.query<{ id: string; slug: string; ready: boolean; elsewhere: boolean }>(
+        `SELECT p.id, p.slug, (p.published OR ${CHECKED} OR EXISTS (SELECT 1 FROM contest_problems WHERE contest_id = $2 AND problem_id = p.id)) AS ready,
+                EXISTS (SELECT 1 FROM contest_problems cp JOIN contests o ON o.id = cp.contest_id WHERE cp.problem_id = p.id AND o.id <> $2 AND o.ends_at > now()) AS elsewhere
          FROM problems p WHERE p.slug = ANY($1)`, [c.problems, saved.id]);
       const ids = c.problems.map((slug) => {
         const p = problems.find((x) => x.slug === slug);
         if (!p) throw new HttpError(422, 'UNKNOWN_PROBLEM', `There is no problem called "${slug}"`);
         if (!p.ready) throw new HttpError(422, 'NOT_CHECKED', `The reference solution of "${slug}" must pass first`);
+        // People in both contests could try it in one and score in the other
+        if (p.elsewhere) throw new HttpError(422, 'IN_ANOTHER_CONTEST', `"${slug}" is in another contest that has not ended`);
         return p.id;
       });
       const { rowCount } = await q.query('SELECT 1 FROM submissions WHERE contest_id = $1 AND problem_id <> ALL($2) LIMIT 1', [saved.id, ids]);
@@ -224,7 +240,7 @@ export function contestRoutes(db: pg.Pool) {
     });
   };
   router.post('/', organiser, async (req, res) => {
-    res.status(201).json({ id: await save(null, req.body) });
+    res.status(201).json({ id: await save(null, req.body, Key.parse(req.get('idempotency-key'))) });
   });
   router.put('/:id', organiser, async (req, res) => {
     await save(Id.parse(req.params.id), req.body);
@@ -238,8 +254,15 @@ export function contestRoutes(db: pg.Pool) {
     res.sendStatus(204);
   });
 
+  /** Final results must not miss a verdict that is still on its way. */
+  async function settled(id: string) {
+    const waiting = (await attemptsOf(id)).filter((a) => a.unfinished).length;
+    if (waiting) throw new HttpError(409, 'STILL_JUDGING', `Wait until everything is judged. Still to do: ${waiting}`);
+  }
+
   /** Ends the freeze for everyone. */
   router.post('/:id/reveal', organiser, async (req, res) => {
+    await settled(Id.parse(req.params.id));
     const { rowCount } = await db.query('UPDATE contests SET revealed = true WHERE id = $1 AND now() >= ends_at', [Id.parse(req.params.id)]);
     if (!rowCount) throw new HttpError(409, 'NOT_OVER', 'Wait until the contest is over');
     boards.clear();
@@ -265,6 +288,7 @@ export function contestRoutes(db: pg.Pool) {
 
   router.get('/:id/results.csv', organiser, async (req, res) => {
     const c = await find(req, res);
+    if (c.phase === 'over') await settled(c.id);
     const [people, attempts, problems] = await Promise.all([peopleOf(c.id), attemptsOf(c.id), problemsOf(c.id)]);
     const emails = new Map(people.map((p) => [p.id, p.email]));
     // A spreadsheet would run a name that starts like a formula

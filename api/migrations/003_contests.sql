@@ -6,6 +6,7 @@ CREATE TABLE contests (
   ends_at TIMESTAMPTZ NOT NULL,
   freeze_minutes INTEGER NOT NULL DEFAULT 0 CHECK (freeze_minutes >= 0), -- before the end, 0 is no freeze
   revealed BOOLEAN NOT NULL DEFAULT false,
+  idempotency_key UUID NOT NULL UNIQUE DEFAULT gen_random_uuid(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   CHECK (ends_at > starts_at)
 );
@@ -39,11 +40,12 @@ CREATE TABLE questions (
   public BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   answered_at TIMESTAMPTZ,
+  idempotency_key UUID NOT NULL,
+  UNIQUE (user_id, idempotency_key),
   CHECK (question IS NOT NULL OR answer IS NOT NULL),
   CHECK ((answer IS NULL) = (answered_at IS NULL))
 );
 CREATE INDEX questions_contest_id ON questions (contest_id, id DESC);
-CREATE INDEX questions_user_id ON questions (user_id);
 CREATE INDEX questions_problem_id ON questions (problem_id);
 
 -- Code that is being written in a contest, so someone can move to another computer.
@@ -64,5 +66,7 @@ CREATE INDEX submissions_contest ON submissions (contest_id, problem_id) WHERE c
 
 -- 0 for a contest or a setter's check, 1 for practice, 2 for a rejudge. Lower goes first.
 ALTER TABLE judgings ADD COLUMN priority SMALLINT NOT NULL DEFAULT 1 CHECK (priority BETWEEN 0 AND 2);
+-- How many samples the problem had when this was judged, so a later edit cannot change an old penalty.
+ALTER TABLE judgings ADD COLUMN samples INTEGER;
 DROP INDEX judgings_unfinished;
 CREATE INDEX judgings_unfinished ON judgings (priority, id) WHERE status <> 'done';

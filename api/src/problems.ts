@@ -3,7 +3,7 @@ import express, { type Response } from 'express';
 import type pg from 'pg';
 import { z } from 'zod';
 import { transaction } from './db.ts';
-import { CURRENT } from './judging.ts';
+import { CURRENT, MAX_UNFINISHED } from './judging.ts';
 import { HttpError, Language, Page, PAGE_SIZE, requireUser, text, type User, userOf } from './http.ts';
 
 const NewProblem = z.strictObject({
@@ -20,6 +20,8 @@ const Source = z.strictObject({
   referenceSource: text(65_536),
 });
 
+/** SQL: problem `$1` is in a contest that has not ended */
+const IN_CONTEST = 'SELECT 1 FROM contest_problems cp JOIN contests c ON c.id = cp.contest_id WHERE cp.problem_id = $1 AND now() < c.ends_at';
 const notFound = () => new HttpError(404, 'NOT_FOUND', 'No such problem');
 const published = () => new HttpError(409, 'PUBLISHED', 'Unpublish the problem before you change it');
 
@@ -99,6 +101,8 @@ export function problemRoutes(db: pg.Pool) {
     await transaction(db, async (c) => {
       const p = await editable(c, req.params.slug as string, res, 'FOR UPDATE');
       if (p.published) throw published();
+      // The judge cannot judge without tests, and would keep trying
+      if (!s.tests.length && (await c.query(IN_CONTEST, [p.id])).rowCount) throw new HttpError(409, 'IN_CONTEST', 'This problem is in a contest, so it needs at least one test');
       await c.query(
         `UPDATE problems SET title = $2, statement = $3, time_limit_ms = $4, memory_limit_mb = $5,
                 reference_language = $6, reference_source = $7, check_id = NULL WHERE id = $1`,
@@ -128,6 +132,9 @@ export function problemRoutes(db: pg.Pool) {
       if (!tests.rowCount || !p.reference_source) {
         throw new HttpError(422, 'INCOMPLETE', 'Add at least one test and a reference solution first');
       }
+      const { rows: [mine] } = await c.query(
+        `SELECT count(*)::int AS n FROM judgings j JOIN submissions s ON s.id = j.submission_id WHERE j.status <> 'done' AND s.user_id = $1`, [userOf(res).id]);
+      if (mine.n >= MAX_UNFINISHED) throw new HttpError(429, 'STILL_JUDGING', 'Wait for your last checks to finish first');
       const { rows } = await c.query<{ id: string }>(
         `INSERT INTO submissions (user_id, idempotency_key, problem_id, language, source) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
         [userOf(res).id, randomUUID(), p.id, p.reference_language, p.reference_source],
@@ -142,8 +149,7 @@ export function problemRoutes(db: pg.Pool) {
   router.post('/:slug/publish', setter, async (req, res) => {
     const p = await editable(db, req.params.slug as string, res);
     if (!p.statement.trim()) throw new HttpError(422, 'INCOMPLETE', 'Write the statement first');
-    const contest = await db.query(
-      'SELECT 1 FROM contest_problems cp JOIN contests c ON c.id = cp.contest_id WHERE cp.problem_id = $1 AND now() < c.ends_at', [p.id]);
+    const contest = await db.query(IN_CONTEST, [p.id]);
     if (contest.rowCount) throw new HttpError(409, 'IN_CONTEST', 'This problem is in a contest that has not ended, so it must stay hidden');
     const { rowCount } = await db.query(
       `UPDATE problems p SET published = true WHERE id = $1 AND ${CHECKED}`,

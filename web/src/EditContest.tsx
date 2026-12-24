@@ -1,6 +1,6 @@
 import { type FormEvent, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
-import { api, useData } from './api.ts';
+import { api, useAttempt, useData } from './api.ts';
 import { type Contest, letter } from './contestData.tsx';
 import { LoadError, Problem, Skeleton, useTitle } from './ui.tsx';
 
@@ -10,7 +10,7 @@ const tomorrow = (hour: number) => { const d = new Date(Date.now() + 86_400_000)
 
 function Form({ contest }: { contest: Contest | null }) {
   const navigate = useNavigate();
-  const known = useData<{ problems: { slug: string; title: string }[] }>('/problems').data?.problems ?? [];
+  const known = useData<{ problems: { slug: string; title: string; published: boolean }[] }>('/problems').data?.problems ?? [];
   const [title, setTitle] = useState(contest?.title ?? '');
   const [description, setDescription] = useState(contest?.description ?? '');
   const [starts, setStarts] = useState(local(contest?.startsAt ?? tomorrow(10)));
@@ -20,6 +20,7 @@ function Form({ contest }: { contest: Contest | null }) {
   const [adding, setAdding] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const attempt = useAttempt();
   const started = contest !== null && contest.phase !== 'before';
   const add = () => {
     const slug = adding.trim();
@@ -34,7 +35,7 @@ function Form({ contest }: { contest: Contest | null }) {
     try {
       const same = (field: string, old: string | undefined) => (old && field === local(old) ? old : new Date(field).toISOString()); // keeps the seconds
       const body = { title, description, startsAt: same(starts, contest?.startsAt), endsAt: same(ends, contest?.endsAt), freezeMinutes: Number(freeze) || 0, problems };
-      const id = contest ? (await api(`/contests/${contest.id}`, 'PUT', body), contest.id) : (await api<{ id: string }>('/contests', 'POST', body)).id;
+      const id = contest ? (await api(`/contests/${contest.id}`, 'PUT', body), contest.id) : (await api<{ id: string }>('/contests', 'POST', body, attempt.headers(JSON.stringify(body)))).id;
       navigate(`/contests/${id}`);
     } catch (err) { setError((err as Error).message); setBusy(false); }
   }
@@ -59,7 +60,7 @@ function Form({ contest }: { contest: Contest | null }) {
           <ol className="list" aria-label="Problems">
             {problems.map((slug, i) => (
               <li key={slug}><span>{letter(i + 1)}. {known.find((k) => k.slug === slug)?.title ?? contest?.problems?.find((p) => p.slug === slug)?.title ?? slug}</span>
-                <span className="row">{i ? <button type="button" className="quiet small" aria-label={`Move ${slug} up`} onClick={() => up(i)}>Move up</button> : null}
+                <span className="row">{known.find((k) => k.slug === slug)?.published ? <span className="tag">Already public</span> : null}{i ? <button type="button" className="quiet small" aria-label={`Move ${slug} up`} onClick={() => up(i)}>Move up</button> : null}
                   <button type="button" className="quiet small" aria-label={`Remove ${slug}`} onClick={() => setProblems(problems.filter((p) => p !== slug))}>Remove</button></span></li>
             ))}
           </ol>

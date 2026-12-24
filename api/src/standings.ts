@@ -7,6 +7,8 @@ export type Attempt = {
   minute: number;
   /** Null while it is being judged */
   verdict: string | null;
+  /** Waiting for a first verdict, or for a new one */
+  unfinished: boolean;
   /** Failed on a test that students can see */
   onSample: boolean;
   /** Sent after the leaderboard froze */

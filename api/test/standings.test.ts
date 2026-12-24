@@ -4,7 +4,7 @@ import { type Attempt, standings } from '../src/standings.ts';
 
 const people = [{ id: '1', name: 'Asha' }, { id: '2', name: 'Ben' }, { id: '3', name: 'Chen' }];
 const at = (userId: string, position: number, minute: number, verdict: string | null, more: Partial<Attempt> = {}): Attempt =>
-  ({ userId, position, minute, verdict, onSample: false, late: false, ...more });
+  ({ userId, position, minute, verdict, onSample: false, late: false, unfinished: verdict === null, ...more });
 const short = (rows: ReturnType<typeof standings>) => rows.map((r) => [r.rank, r.name, r.solved, r.penalty]);
 
 test('more problems win, then less penalty, and equal scores share a rank', () => {

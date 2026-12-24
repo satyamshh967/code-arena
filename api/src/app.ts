@@ -4,7 +4,7 @@ import express, { type ErrorRequestHandler, type RequestHandler } from 'express'
 import type pg from 'pg';
 import { z } from 'zod';
 import { type AuthConfig, authRoutes, loadUser } from './auth.ts';
-import { body, HttpError, Id, limiter, requireUser, userOf } from './http.ts';
+import { body, HttpError, Id, Key, limiter, requireUser, userOf } from './http.ts';
 import { claim, finish, getSubmission, listSubmissions, NewSubmission, renew, Result, submit } from './judging.ts';
 import { contestRoutes } from './contests.ts';
 import { problemRoutes } from './problems.ts';
@@ -90,7 +90,7 @@ export function createApp(db: pg.Pool, config: Config) {
   const perUser = limiter(20, 1);
   const submissions = express.Router().use(requireUser(), body('300kb'));
   submissions.post('/', async (req, res) => {
-    const key = z.uuid('Idempotency-Key must be a UUID').parse(req.get('idempotency-key'));
+    const key = Key.parse(req.get('idempotency-key'));
     const submission = NewSubmission.parse(req.body);
     perUser(userOf(res).id);
     const result = await submit(db, userOf(res).id, key, submission);

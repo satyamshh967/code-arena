@@ -15,6 +15,7 @@ export type Role = 'student' | 'setter' | 'organiser';
 export type User = { id: string; email: string; name: string | null; role: Role };
 
 export const Id = z.string().regex(/^[1-9]\d{0,17}$/, 'must be a number');
+export const Key = z.uuid('Idempotency-Key must be a UUID');
 export const Page = z.coerce.number().int().min(1).max(10_000).default(1);
 export const PAGE_SIZE = 50;
 /** Postgres text cannot hold NUL */

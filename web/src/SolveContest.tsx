@@ -17,13 +17,14 @@ export default function SolveContest() {
   const open = c?.phase === 'running' && c.registered;
   const { reload } = contest;
   const drafts = problem.data?.drafts;
+  const slug = problem.data?.slug;
   const inContest = useMemo(() => drafts && {
     id, open, drafts, judged: reload,
     save: async (language: Language, source: string) => {
-      await api(`${base}/problems/${position}/draft`, 'PUT', { language, source });
+      await api(`${base}/drafts`, 'PUT', { problem: slug, language, source });
       drafts[language] = source; // so changing the language and back shows it
     },
-  }, [id, open, drafts, reload, base, position]);
+  }, [id, open, drafts, reload, base, slug]);
   useTitle(problem.data ? `${letter(position)}. ${problem.data.title}` : undefined);
   const failed = problem.error && !problem.data ? problem : contest.error && !c ? contest : null;
   if (failed) return <LoadError error={failed.error!} retry={failed.reload} />;

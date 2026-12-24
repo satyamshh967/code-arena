@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { api } from './api.ts';
+import { api, useAttempt } from './api.ts';
 import { Clock, type Contest as Data, type ContestProblem, letter, type Question, useContest, useNews, when } from './contestData.tsx';
 import { Statement } from './Statement.tsx';
 import { Icon, LoadError, Problem, Skeleton, useMe, useTitle } from './ui.tsx';
@@ -57,11 +57,13 @@ function Questions({ contest, reload }: { contest: Data; reload: () => void }) {
   const [error, setError] = useState('');
   const [sent, setSent] = useState(false);
   const { canManage, questions } = contest;
+  const attempt = useAttempt();
   async function send(e: FormEvent) {
     e.preventDefault();
     setError('');
     try {
-      await api(`/contests/${contest.id}/questions`, 'POST', { text, position: position ? Number(position) : null });
+      await api(`/contests/${contest.id}/questions`, 'POST', { text, position: position ? Number(position) : null }, attempt.headers(`${position} ${text}`));
+      attempt.done();
       setText('');
       setSent(true);
       reload();
@@ -130,6 +132,7 @@ function Manage({ contest, reload }: { contest: Data; reload: () => void }) {
         </div>
       ) : null}
       {broken.map((p) => <Problem key={p.slug}>Problem {letter(p.position)} was changed, and its reference solution has not passed since. <Link to={`/problems/${p.slug}/edit`}>Check it</Link></Problem>)}
+      {contest.failed ? <Problem>The judge failed on {contest.failed} {contest.failed === 1 ? 'submission' : 'submissions'}, so an older verdict or none counts. Judge that problem again.</Problem> : null}
       <div role="status">{message}</div>
       {error ? <Problem>{error}</Problem> : null}
     </section>
