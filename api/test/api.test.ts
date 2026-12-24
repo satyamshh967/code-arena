@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { after, before, beforeEach, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import pg from 'pg';
 import { createApp } from '../src/app.ts';
 import { migrate } from '../src/db.ts';
@@ -44,7 +45,9 @@ before(async () => {
 after(async () => {
   server.close();
   await db.end();
-  await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+  // The pool does not wait until its connections are really closed
+  while ((await admin.query('SELECT 1 FROM pg_stat_activity WHERE datname = $1', [name])).rowCount) await sleep(20);
+  await admin.query(`DROP DATABASE ${name}`);
   await admin.end();
 });
 beforeEach(async () => {

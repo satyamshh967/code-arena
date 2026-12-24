@@ -21,7 +21,7 @@ const running = new Set<ChildProcess>();
 let db: pg.Client;
 
 function start(cmd: string, args: string[] = []) {
-  const child = spawn(cmd, args, { env, stdio: ['ignore', 'inherit', 'inherit'] });
+  const child = spawn(cmd, args, { env, stdio: ['ignore', 'inherit', 'inherit'], detached: true });
   running.add(child);
   child.once('exit', () => running.delete(child));
   return child;
@@ -88,9 +88,9 @@ test('a killed judge loses nothing, and its container is removed', async () => {
   startJudge();
   assert.equal((await until(id, (s) => s.status === 'done')).verdict, 'accepted');
   assert.deepEqual(await attempts(id), [2]);
-  await sleep(500);
-  const left = execFileSync('docker', ['ps', '-aq', '--filter', 'label=codearena.judge=crash-test'], { encoding: 'utf8' });
-  assert.equal(left, '');
+  const left = () => execFileSync('docker', ['ps', '-aq', '--filter', 'label=codearena.judge=crash-test'], { encoding: 'utf8' });
+  for (let i = 0; i < 30 && left(); i++) await sleep(500); // the judge cleans up every 10 seconds
+  assert.equal(left(), '');
 });
 
 test('the API can restart while a job runs', async () => {
@@ -108,7 +108,9 @@ test('a judge that is asked to stop finishes its job first', async () => {
   const judge = [...running].find((c) => c.spawnfile === process.env.JUDGE_BIN)!;
   const id = await submit(slow);
   await until(id, (s) => s.status === 'running');
-  await stop(judge, 'SIGTERM');
+  const exited = once(judge, 'exit');
+  process.kill(-judge.pid!, 'SIGINT'); // Ctrl-C reaches the whole process group
+  await exited;
   const s = await until(id, () => true);
   assert.equal(s.verdict, 'accepted');
   assert.deepEqual(await attempts(id), [1]);
