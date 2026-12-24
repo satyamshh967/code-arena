@@ -124,7 +124,7 @@
   * **Strict Timeout**: 5 seconds maximum execution time with immediate `SIGKILL` termination.
   * **Network Isolation**: `--network=none` to completely block outbound requests or reverse shells.
   * **Buffer Limit**: 512 KB cap on stdout/stderr to prevent memory exhaustion attacks.
-  * **Safe Development Fallback**: Built-in isolated process sandbox when the Docker daemon is unavailable.
+  * **No Docker, no execution**: If the Docker daemon isn't running, the run is refused with an error. User code is never run directly on the host.
 
 ---
 
@@ -160,6 +160,7 @@
 
 #### Prerequisites
 - Node.js 18+
+- Docker, with the runner images built (step 2 of Option A). Without it everything works except **Run**
 - Redis (optional — services automatically fall back to resilient in-memory mode if Redis is offline)
 
 1. **Install dependencies**:
@@ -193,9 +194,16 @@
 The repository contains an automated test suite verifying CRDT convergence, queue lifecycles, and container sandbox security:
 
 ```bash
+# Install the server, execution service and test dependencies
+npm install
+npm --prefix server install
+npm --prefix execution-service install
+
 # Run all integration tests
 npm test
 ```
+
+The sandbox tests run code in the real containers, so they need Docker and the runner images. They are skipped if Docker isn't running, except in CI.
 
 ### Targeted Test Commands:
 ```bash
@@ -209,7 +217,6 @@ npm run test:queue
 npm run test:sandbox
 
 # 4. Boot the real server and verify Yjs sync, socket.io room handlers and the execute API
-#    (requires `npm install` in client/ for socket.io-client)
 npm run test:server
 
 # Client unit tests

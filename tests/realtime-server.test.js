@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { createRequire } from 'node:module';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
+import { io as ioClient } from 'socket.io-client';
+import { startStubExecutionService } from './helpers/stubExecutionService.js';
 
-// socket.io-client is a client dependency; resolve it from there
-const requireFromClient = createRequire(new URL('../client/package.json', import.meta.url));
-const { io: ioClient } = requireFromClient('socket.io-client');
+const executionService = await startStubExecutionService({ 'console.log(1 + 1)': '2' });
+process.env.EXECUTION_SERVICE_URL = executionService.url; // read when the server config loads
 
 process.env.PORT = '0';
 process.env.NODE_ENV = 'test';
@@ -51,6 +51,7 @@ test('Real-time server integration', async (t) => {
     }
     io.close();
     server.close();
+    await executionService.close();
   });
 
   await t.test('seeds a new room document exactly once and converges two editors', async () => {

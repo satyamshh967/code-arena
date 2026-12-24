@@ -1,5 +1,4 @@
 import { dockerManager } from '../sandbox/dockerManager.js';
-import { runLocalSandbox } from '../sandbox/localRunner.js';
 import { normalizeLanguage } from '../sandbox/securityPolicy.js';
 
 /**
@@ -27,17 +26,23 @@ export const executeCode = async (language, code, stdin = '', onChunk = null) =>
   }
 
   try {
-    if (await dockerManager.isDockerAvailable()) {
-      const runtime = DOCKER_RUNTIMES[lang];
-      const env = [`SOURCE_B64=${Buffer.from(code, 'utf8').toString('base64')}`];
-      const cmd = ['sh', '-c', `printf '%s' "$SOURCE_B64" | base64 -d > ${runtime.file} && unset SOURCE_B64 && ${runtime.run}`];
-
-      const { output, error, exitCode } = await dockerManager.runInSandbox(runtime.image, cmd, stdin, onChunk, env);
-      return { output, error, exitCode, executionTime: Date.now() - startTime };
+    // The container is the only isolation boundary, so there is deliberately no
+    // way to run code without it.
+    if (!(await dockerManager.isDockerAvailable())) {
+      return {
+        output: '',
+        error: 'Code execution is unavailable: the Docker sandbox is not running.',
+        exitCode: -1,
+        executionTime: Date.now() - startTime
+      };
     }
 
-    // Local process fallback when no Docker daemon is reachable
-    return await runLocalSandbox(lang, code, stdin, onChunk);
+    const runtime = DOCKER_RUNTIMES[lang];
+    const env = [`SOURCE_B64=${Buffer.from(code, 'utf8').toString('base64')}`];
+    const cmd = ['sh', '-c', `printf '%s' "$SOURCE_B64" | base64 -d > ${runtime.file} && unset SOURCE_B64 && ${runtime.run}`];
+
+    const { output, error, exitCode } = await dockerManager.runInSandbox(runtime.image, cmd, stdin, onChunk, env);
+    return { output, error, exitCode, executionTime: Date.now() - startTime };
   } catch (err) {
     return {
       output: '',
