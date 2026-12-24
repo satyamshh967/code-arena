@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, beforeEach, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -15,13 +16,27 @@ let base: string;
 let server: ReturnType<ReturnType<typeof createApp>['listen']>;
 
 const auth = (token: string) => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
-const A = 'a'.repeat(32);
 const J = 'j'.repeat(32);
 const sum = { problem: 'sum', language: 'python', source: 'print(1)' };
 
-const post = (path: string, token: string, body: unknown, headers = {}) =>
-  fetch(base + path, { method: 'POST', headers: { ...auth(token), ...headers }, body: JSON.stringify(body) });
-const submit = (body: unknown = sum, key: string = randomUUID()) => post('/api/submissions', A, body, { 'Idempotency-Key': key });
+const post = (path: string, token: string, body: unknown) =>
+  fetch(base + path, { method: 'POST', headers: auth(token), body: JSON.stringify(body) });
+let student = ''; // a session cookie
+const as = (cookie: string, method: string, path: string, body?: unknown, headers = {}) =>
+  fetch(base + path, { method, redirect: 'manual', headers: { Cookie: cookie, 'Content-Type': 'application/json', ...headers }, body: body === undefined ? null : JSON.stringify(body) });
+const submit = (body: unknown = sum, key: string = randomUUID(), who = student) =>
+  as(who, 'POST', '/api/submissions', body, { 'Idempotency-Key': key });
+const mails: { to: string; code: string }[] = [];
+const sessionOf = (res: Response) => res.headers.getSetCookie().find((c) => c.startsWith('session='))!.split(';')[0]!;
+/** Signs in with an emailed code, as a person would. */
+async function signIn(email: string, role?: string) {
+  const { id } = (await (await as('', 'POST', '/api/auth/email', { email })).json()) as any;
+  const res = await as('', 'POST', '/api/auth/email/verify', { id, code: mails.at(-1)!.code });
+  assert.equal(res.status, 204);
+  if (role) await db.query('UPDATE users SET role = $2 WHERE email = $1', [email, role]);
+  return sessionOf(res);
+}
+const codeOf = async (res: Response) => ((await res.json()) as any).error.code;
 const claim = async () => {
   const res = await post('/api/judge/claims', J, {});
   return res.status === 204 ? null : ((await res.json()) as any);
@@ -29,8 +44,21 @@ const claim = async () => {
 const accepted = (attempt: number) => ({ attempt, verdict: 'accepted', failedTest: null, cpuMs: 5, memoryKb: 900, message: '' });
 const finish = (id: string, body: unknown) => post(`/api/judge/jobs/${id}/result`, J, body);
 const expireLeases = () => db.query(`UPDATE judgings SET lease_until = now() - interval '1 second' WHERE status = 'running'`);
-const read = async (id: string) => (await (await fetch(`${base}/api/submissions/${id}`, { headers: auth(A) })).json()) as any;
+const read = async (id: string) => (await (await as(student, 'GET', `/api/submissions/${id}`)).json()) as any;
 const count = async (table: string) => (await db.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n;
+
+// Answers like GitHub. The tests change `profile` to sign in as someone else.
+const profile = { id: 7, login: 'octo', name: 'Octo Cat' as string | null, emails: [] as object[] };
+const github = createServer((req, res) => {
+  const answer = { '/login/oauth/access_token': { access_token: 't' }, '/user': profile, '/user/emails': profile.emails }[req.url!];
+  res.writeHead(answer ? 200 : 404, { 'Content-Type': 'application/json' }).end(JSON.stringify(answer ?? {}));
+});
+async function githubSignIn(state?: string) {
+  const start = await as('', 'GET', '/api/auth/github');
+  const cookie = start.headers.getSetCookie()[0]!.split(';')[0]!;
+  const real = new URL(start.headers.get('location')!).searchParams.get('state')!;
+  return as(cookie, 'GET', `/api/auth/github/callback?code=c&state=${state ?? real}`);
+}
 
 before(async () => {
   await admin.connect();
@@ -39,11 +67,21 @@ before(async () => {
   url.pathname = name;
   db = new pg.Pool({ connectionString: url.href });
   await Promise.all([migrate(db), migrate(db)]); // two servers starting at once
-  server = createApp(db, { apiToken: A, judgeToken: J, leaseSeconds: 30 }).listen(0);
+  github.listen(0);
+  const githubUrl = `http://localhost:${(github.address() as AddressInfo).port}`;
+  server = createApp(db, {
+    judgeToken: J, leaseSeconds: 30, publicUrl: 'http://arena.test', organiserEmail: 'boss@college.test',
+    sendMail: async (to, subject) => {
+      if (to.startsWith('broken')) throw new Error('no such mailbox');
+      mails.push({ to, code: subject.slice(0, 6) });
+    },
+    github: { clientId: 'id', clientSecret: 'secret', url: githubUrl, apiUrl: githubUrl },
+  }).listen(0);
   base = `http://localhost:${(server.address() as AddressInfo).port}`;
 });
 after(async () => {
   server.close();
+  github.close();
   await db.end();
   // The pool does not wait until its connections are really closed
   while ((await admin.query('SELECT 1 FROM pg_stat_activity WHERE datname = $1', [name])).rowCount) await sleep(20);
@@ -51,8 +89,9 @@ after(async () => {
   await admin.end();
 });
 beforeEach(async () => {
-  await db.query('TRUNCATE problems, submissions CASCADE');
-  await db.query(`WITH p AS (INSERT INTO problems (slug, time_limit_ms, memory_limit_mb) VALUES ('sum', 1000, 128) RETURNING id)
+  await db.query('TRUNCATE problems, submissions, users, login_codes CASCADE');
+  student = await signIn(`${randomUUID()}@college.test`); // new each time, because sign-in is rate limited
+  await db.query(`WITH p AS (INSERT INTO problems (slug, published, time_limit_ms, memory_limit_mb) VALUES ('sum', true, 1000, 128) RETURNING id)
                   INSERT INTO problem_tests SELECT id, n, n || ' 1', (n + 1)::text FROM p, generate_series(1, 12) n`);
 });
 
@@ -91,7 +130,8 @@ test('a key cannot be reused for different code', async () => {
 });
 
 test('many judges never take the same job', async () => {
-  await Promise.all(Array.from({ length: 40 }, () => submit()));
+  const other = await signIn(`${randomUUID()}@college.test`);
+  await Promise.all(Array.from({ length: 40 }, (_, i) => submit(sum, randomUUID(), i % 2 ? student : other)));
   const jobs = (await Promise.all(Array.from({ length: 60 }, claim))).filter(Boolean);
   // A claim may find nothing while others hold the rows, so collect the rest one by one
   for (let j = await claim(); j; j = await claim()) jobs.push(j);
@@ -163,14 +203,220 @@ test('bad requests are refused', async () => {
     assert.ok(((await res.json()) as any).error.code);
   }
   assert.equal((await submit(sum, 'not-a-uuid')).status, 422);
-  assert.equal((await fetch(`${base}/api/submissions/1%20or%201`, { headers: auth(A) })).status, 422);
-  assert.equal((await fetch(`${base}/api/submissions/999`, { headers: auth(A) })).status, 404);
+  assert.equal((await as(student, 'GET', '/api/submissions/1%20or%201')).status, 422);
+  assert.equal((await as(student, 'GET', '/api/submissions/999')).status, 404);
   assert.equal(await count('submissions'), 0);
 });
 
-test('each token opens only its own door', async () => {
+test('judges and people cannot use each other\'s doors', async () => {
   assert.equal((await post('/api/submissions', J, sum)).status, 401);
-  assert.equal((await post('/api/judge/claims', A, {})).status, 401);
+  assert.equal((await as(student, 'POST', '/api/judge/claims', {})).status, 401);
   assert.equal((await fetch(`${base}/api/submissions/1`)).status, 401);
   assert.equal((await fetch(`${base}/health`)).status, 200);
+});
+
+test('an emailed code works once, for five tries and for its own request', async () => {
+  const ask = async (email: string) => ((await (await as('', 'POST', '/api/auth/email', { email })).json()) as any).id as string;
+  const verify = (id: string, code: string) => as('', 'POST', '/api/auth/email/verify', { id, code });
+  const id = await ask(' Asha@College.test ');
+  const { to, code } = mails.at(-1)!;
+  assert.equal(to, 'asha@college.test');
+  const wrong = code === '000000' ? '000001' : '000000';
+  assert.equal(await codeOf(await verify(id, wrong)), 'WRONG_CODE');
+  assert.equal((await verify(randomUUID(), code)).status, 422);
+
+  const both = await Promise.all([verify(id, code), verify(id, code)]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [204, 422]);
+  const res = both.find((r) => r.status === 204)!;
+  assert.match(res.headers.getSetCookie().join(), /HttpOnly.*SameSite=Lax/);
+  const { user } = (await (await as(sessionOf(res), 'GET', '/api/me')).json()) as any;
+  assert.deepEqual([user.email, user.role, user.name], ['asha@college.test', 'student', null]);
+
+  const second = await ask('asha@college.test');
+  const right = mails.at(-1)!.code;
+  for (let i = 0; i < 5; i++) await verify(second, right === '000000' ? '000001' : '000000');
+  assert.equal((await verify(second, right)).status, 422);
+
+  const old = await ask('asha@college.test');
+  await db.query(`UPDATE login_codes SET expires_at = now() - interval '1 second'`);
+  assert.equal((await verify(old, mails.at(-1)!.code)).status, 422);
+});
+
+test('asking for many codes is stopped, and a mail failure is reported', async () => {
+  const statuses = [];
+  for (let i = 0; i < 6; i++) statuses.push((await as('', 'POST', '/api/auth/email', { email: 'many@college.test' })).status);
+  assert.deepEqual(statuses, [202, 202, 202, 202, 202, 429]);
+  assert.equal((await as('', 'POST', '/api/auth/email', { email: 'broken@college.test' })).status, 502);
+  assert.equal((await as('', 'POST', '/api/auth/email', { email: 'a@b.test\nBcc: x@y.test' })).status, 422);
+});
+
+test('signing out ends the session, and only a hash of it was stored', async () => {
+  const token = student.split('=')[1]!;
+  const { rows } = await db.query('SELECT token_hash FROM sessions');
+  assert.ok(rows.every((r) => !r.token_hash.includes(token)));
+  assert.equal((await as(student, 'POST', '/api/auth/signout')).status, 204);
+  assert.equal(((await (await as(student, 'GET', '/api/me')).json()) as any).user, null);
+  assert.equal((await submit()).status, 401);
+});
+
+test('an expired session is refused', async () => {
+  await db.query(`UPDATE sessions SET expires_at = now() - interval '1 second'`);
+  assert.equal((await submit()).status, 401);
+});
+
+test('GitHub sign-in joins the account with the same verified address', async () => {
+  const email = `${randomUUID()}@college.test`;
+  await signIn(email);
+  Object.assign(profile, { id: 7, emails: [{ email: 'x@y.test', primary: false, verified: true }, { email, primary: true, verified: true }] });
+  const res = await githubSignIn();
+  assert.equal(res.headers.get('location'), 'http://arena.test/');
+  const me = async (r: Response) => ((await (await as(sessionOf(r), 'GET', '/api/me')).json()) as any).user;
+  const first = await me(res);
+  assert.deepEqual([first.email, first.name], [email, 'Octo Cat']);
+
+  // The same GitHub account with a new address is still the same person
+  profile.emails = [{ email: 'moved@college.test', primary: true, verified: true }];
+  assert.equal((await me(await githubSignIn())).id, first.id);
+});
+
+test('GitHub sign-in refuses an unverified address and a wrong state', async () => {
+  Object.assign(profile, { id: 8, emails: [{ email: 'boss@college.test', primary: true, verified: false }] });
+  for (const res of [await githubSignIn(), await githubSignIn('forged')]) {
+    assert.equal(res.headers.get('location'), 'http://arena.test/signin?error=github');
+    assert.ok(!res.headers.getSetCookie().some((c) => c.startsWith('session=')));
+  }
+});
+
+test('people choose a name', async () => {
+  assert.equal((await as(student, 'PATCH', '/api/me', { name: '  Asha R ' })).status, 204);
+  assert.equal(((await (await as(student, 'GET', '/api/me')).json()) as any).user.name, 'Asha R');
+  for (const body of [{ name: ' ' }, { name: 'x'.repeat(51) }, { name: 'a\u202eb' }, { name: 'a', role: 'organiser' }]) {
+    assert.equal((await as(student, 'PATCH', '/api/me', body)).status, 422);
+  }
+});
+
+test('only an organiser gives roles, and not to themselves', async () => {
+  const boss = await signIn('boss@college.test');
+  const { users, total } = (await (await as(boss, 'GET', '/api/users')).json()) as any;
+  assert.equal(total, 2);
+  const [other, self] = users;
+  assert.equal(self.role, 'organiser');
+  assert.equal((await as(student, 'GET', '/api/users')).status, 403);
+  assert.equal((await as(student, 'PATCH', `/api/users/${other.id}`, { role: 'organiser' })).status, 403);
+  assert.equal((await as(boss, 'PATCH', `/api/users/${self.id}`, { role: 'student' })).status, 409);
+  assert.equal((await as(boss, 'PATCH', `/api/users/${other.id}`, { role: 'setter' })).status, 204);
+  assert.equal((await as(student, 'POST', '/api/problems', { slug: 'mine', title: 'Mine' })).status, 201);
+});
+
+test('people cannot see or continue each other\'s submissions', async () => {
+  const key = randomUUID();
+  const { id } = (await (await submit(sum, key)).json()) as any;
+  const other = await signIn(`${randomUUID()}@college.test`);
+  assert.equal((await as(other, 'GET', `/api/submissions/${id}`)).status, 404);
+  assert.deepEqual(await (await as(other, 'GET', '/api/submissions?problem=sum')).json(), { submissions: [] });
+  // The same key from someone else is a different submission
+  assert.notEqual(((await (await submit(sum, key, other)).json()) as any).id, id);
+  const mine = (await (await as(student, 'GET', '/api/submissions?problem=sum')).json()) as any;
+  assert.deepEqual(mine.submissions.map((s: any) => s.id), [id]);
+  assert.deepEqual(((await (await as(student, 'GET', `/api/submissions?problem=sum&before=${id}`)).json()) as any).submissions, []);
+});
+
+test('one person cannot flood the queue', async () => {
+  const statuses = await Promise.all(Array.from({ length: 21 }, async () => (await submit()).status));
+  assert.equal(statuses.filter((s) => s === 429).length, 1);
+});
+
+test('requests from other websites are refused', async () => {
+  const from = (Origin: string) => as(student, 'POST', '/api/submissions', sum, { Origin, 'Idempotency-Key': randomUUID() });
+  assert.equal((await from('http://evil.test')).status, 403);
+  assert.equal((await from('null')).status, 403);
+  assert.equal((await from('http://arena.test')).status, 202);
+});
+
+const draft = {
+  title: 'Double', statement: 'Print **twice** the number.', timeLimitMs: 1000, memoryLimitMb: 128,
+  tests: [{ input: 'HIDDEN-IN', expected: 'HIDDEN-OUT', sample: false }, { input: '2', expected: '4', sample: true }],
+  referenceLanguage: 'python', referenceSource: 'REFERENCE',
+};
+
+test('a problem is published only after its reference solution passes the current tests', async () => {
+  const setter = await signIn(`${randomUUID()}@college.test`, 'setter');
+  const go = async (action: string) => as(setter, 'POST', `/api/problems/double/${action}`);
+  const judge = async (verdict: string) => {
+    const job = await claim();
+    assert.equal((await finish(job.id, { ...accepted(1), verdict })).status, 204);
+    return job;
+  };
+  assert.equal((await as(setter, 'POST', '/api/problems', { slug: 'double', title: 'Double' })).status, 201);
+  assert.equal((await as(setter, 'POST', '/api/problems', { slug: 'double', title: 'Again' })).status, 409);
+  assert.equal(await codeOf(await go('check')), 'INCOMPLETE');
+  assert.equal((await as(setter, 'PUT', '/api/problems/double', draft)).status, 204);
+  assert.equal(await codeOf(await go('publish')), 'NOT_CHECKED');
+
+  const checks = await Promise.all([go('check'), go('check')]); // a double click
+  assert.equal(new Set(await Promise.all(checks.map(async (r) => ((await r.json()) as any).id))).size, 1);
+  assert.equal(await codeOf(await go('publish')), 'NOT_CHECKED');
+  const job = await judge('wrong_answer');
+  assert.equal(job.source, 'REFERENCE');
+  assert.deepEqual([job.samples, job.tests[0].input], [1, '2']); // samples first
+  assert.equal(await codeOf(await go('publish')), 'NOT_CHECKED');
+
+  await go('check');
+  await judge('accepted');
+  await as(setter, 'PUT', '/api/problems/double', { ...draft, title: 'Changed after the check' });
+  assert.equal(await codeOf(await go('publish')), 'NOT_CHECKED');
+
+  await go('check');
+  await judge('accepted');
+  assert.equal((await submit({ ...sum, problem: 'double' })).status, 404);
+  assert.equal((await go('publish')).status, 204);
+  assert.equal((await submit({ ...sum, problem: 'double' })).status, 202);
+  assert.equal(await codeOf(await as(setter, 'PUT', '/api/problems/double', draft)), 'PUBLISHED');
+  assert.equal((await go('unpublish')).status, 204);
+  assert.equal((await as(setter, 'PUT', '/api/problems/double', draft)).status, 204);
+});
+
+test('hidden tests and the reference solution never leave the editor', async () => {
+  const setter = await signIn(`${randomUUID()}@college.test`, 'setter');
+  const rival = await signIn(`${randomUUID()}@college.test`, 'setter');
+  await as(setter, 'POST', '/api/problems', { slug: 'double', title: 'Double' });
+  await as(setter, 'PUT', '/api/problems/double', draft);
+  for (const who of ['', student, rival]) {
+    assert.equal((await as(who, 'GET', '/api/problems/double')).status, 404); // a draft
+    assert.ok(!(await (await as(who, 'GET', '/api/problems')).text()).includes('double'));
+    assert.ok([401, 403, 404].includes((await as(who, 'PUT', '/api/problems/double', draft)).status));
+  }
+  await db.query(`UPDATE problems SET published = true WHERE slug = 'double'`);
+  for (const who of ['', student, rival, setter]) {
+    const body = await (await as(who, 'GET', '/api/problems/double')).text();
+    assert.ok(body.includes('Print **twice**') && !/HIDDEN|REFERENCE/.test(body));
+    assert.deepEqual(JSON.parse(body).samples, [{ input: '2', expected: '4' }]);
+  }
+  for (const who of ['', student, rival]) {
+    for (const [method, path] of [['GET', 'source'], ['POST', 'check'], ['POST', 'publish'], ['POST', 'unpublish']] as const) {
+      const res = await as(who, method, `/api/problems/double/${path}`);
+      assert.ok([401, 403, 404].includes(res.status), `${method} ${path} answered ${res.status}`);
+      assert.ok(!/HIDDEN|REFERENCE/.test(await res.text()));
+    }
+  }
+  assert.equal(((await (await as(setter, 'GET', '/api/problems/double/source')).json()) as any).tests.length, 2);
+  const boss = await signIn('boss@college.test');
+  assert.equal((await as(boss, 'GET', '/api/problems/double/source')).status, 200);
+});
+
+test('someone who loses the setter role loses their drafts too', async () => {
+  const setter = await signIn(`${randomUUID()}@college.test`, 'setter');
+  await as(setter, 'POST', '/api/problems', { slug: 'double', title: 'Double' });
+  await db.query(`UPDATE users SET role = 'student'`);
+  assert.equal((await as(setter, 'GET', '/api/problems/double')).status, 404);
+  assert.equal((await as(setter, 'GET', '/api/problems/double/source')).status, 403);
+});
+
+test('the list shows what someone has solved', async () => {
+  await submit();
+  const job = await claim();
+  await finish(job.id, accepted(1));
+  const list = async (who: string) => ((await (await as(who, 'GET', '/api/problems')).json()) as any).problems;
+  assert.equal((await list(student))[0].solved, true);
+  assert.equal((await list(''))[0].solved, false);
 });

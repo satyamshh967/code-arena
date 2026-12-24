@@ -1,14 +1,14 @@
 import type pg from 'pg';
 import { z } from 'zod';
+import { Language, text } from './http.ts';
 
 /** After this many attempts the judge itself is failing, so stop instead of looping for ever. */
 const MAX_ATTEMPTS = 3;
 
 export const NewSubmission = z.strictObject({
   problem: z.string().min(1).max(100),
-  language: z.enum(['python', 'javascript', 'cpp', 'java']),
-  // Postgres text cannot hold NUL
-  source: z.string().min(1).max(65536).refine((s) => !s.includes('\0'), 'must not contain NUL'),
+  language: Language,
+  source: text(65536).min(1),
 });
 export type NewSubmission = z.infer<typeof NewSubmission>;
 
@@ -25,39 +25,51 @@ export type Result = z.infer<typeof Result>;
 export type Submitted = { id: string } | 'unknown_problem' | 'key_reused';
 
 /** Save and queue in one statement, so a crash cannot leave a submission that is never judged. */
-export async function submit(db: pg.Pool, key: string, s: NewSubmission): Promise<Submitted> {
+export async function submit(db: pg.Pool, userId: string, key: string, s: NewSubmission): Promise<Submitted> {
   const created = await db.query<{ id: string }>(
     `WITH s AS (
-       INSERT INTO submissions (idempotency_key, problem_id, language, source)
-       SELECT $1, id, $3, $4 FROM problems WHERE slug = $2
-       ON CONFLICT (idempotency_key) DO NOTHING RETURNING id
+       INSERT INTO submissions (idempotency_key, problem_id, language, source, user_id)
+       SELECT $1, id, $3, $4, $5 FROM problems WHERE slug = $2 AND published
+       ON CONFLICT (user_id, idempotency_key) DO NOTHING RETURNING id
      ), j AS (INSERT INTO judgings (submission_id) SELECT id FROM s)
      SELECT id FROM s`,
-    [key, s.problem, s.language, s.source],
+    [key, s.problem, s.language, s.source, userId],
   );
   if (created.rows[0]) return created.rows[0];
 
   const { rows } = await db.query<{ id: string; same: boolean }>(
     `SELECT s.id, (p.slug = $2 AND s.language = $3 AND s.source = $4) AS same
-     FROM submissions s JOIN problems p ON p.id = s.problem_id WHERE s.idempotency_key = $1`,
-    [key, s.problem, s.language, s.source],
+     FROM submissions s JOIN problems p ON p.id = s.problem_id WHERE s.idempotency_key = $1 AND s.user_id = $5`,
+    [key, s.problem, s.language, s.source, userId],
   );
   if (!rows[0]) return 'unknown_problem';
   return rows[0].same ? { id: rows[0].id } : 'key_reused';
 }
 
-/** The latest judging. `ahead` tells someone waiting that the queue is moving. */
-export async function getSubmission(db: pg.Pool, id: string) {
+/** The latest judging, for the person who submitted. `ahead` tells someone waiting that the queue is moving. */
+export async function getSubmission(db: pg.Pool, userId: string, id: string) {
   const { rows } = await db.query(
     `SELECT s.id, s.language, s.created_at AS "createdAt", j.status, j.verdict, j.failed_test AS "failedTest",
             j.cpu_ms AS "cpuMs", j.memory_kb AS "memoryKb", j.message,
             CASE WHEN j.status = 'queued' THEN
               (SELECT count(*)::int FROM judgings q WHERE q.status <> 'done' AND q.id < j.id) END AS ahead
      FROM submissions s JOIN judgings j ON j.submission_id = s.id
-     WHERE s.id = $1 ORDER BY j.id DESC LIMIT 1`,
-    [id],
+     WHERE s.id = $1 AND s.user_id = $2 ORDER BY j.id DESC LIMIT 1`,
+    [id, userId],
   );
   return rows[0];
+}
+
+/** Someone's own submissions to one problem, newest first. `before` continues the list. */
+export async function listSubmissions(db: pg.Pool, userId: string, problem: string, before: string | undefined) {
+  const { rows } = await db.query(
+    `SELECT s.id, s.language, s.created_at AS "createdAt", j.status, j.verdict, j.failed_test AS "failedTest"
+     FROM submissions s JOIN problems p ON p.id = s.problem_id
+     JOIN LATERAL (SELECT * FROM judgings WHERE submission_id = s.id ORDER BY id DESC LIMIT 1) j ON true
+     WHERE s.user_id = $1 AND p.slug = $2 AND ($3::bigint IS NULL OR s.id < $3) ORDER BY s.id DESC LIMIT 20`,
+    [userId, problem, before ?? null],
+  );
+  return rows;
 }
 
 /** Take the oldest job that is waiting or whose worker stopped renewing its lease. */
@@ -79,7 +91,8 @@ export async function claim(db: pg.Pool, leaseSeconds: number) {
      )
      SELECT t.id, t.attempt, s.language, s.source, p.time_limit_ms AS "timeLimitMs", p.memory_limit_mb AS "memoryLimitMb",
             (SELECT coalesce(json_agg(json_build_object('input', input, 'expected', expected) ORDER BY position), '[]')
-             FROM problem_tests WHERE problem_id = p.id) AS tests
+             FROM problem_tests WHERE problem_id = p.id) AS tests,
+            (SELECT count(*)::int FROM problem_tests WHERE problem_id = p.id AND sample) AS samples
      FROM taken t JOIN submissions s ON s.id = t.submission_id JOIN problems p ON p.id = s.problem_id`,
     [leaseSeconds, MAX_ATTEMPTS],
   );

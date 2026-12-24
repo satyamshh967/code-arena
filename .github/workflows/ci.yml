@@ -170,16 +170,18 @@ jobs:
           JUDGE_BIN=/tmp/judge-worker npm run test:crash
       - name: The README instructions for the judge
         run: |
-          sh setup.sh
+          sh setup.sh setter@example.com
           docker compose up -d --build --wait --wait-timeout 120
           docker compose exec -T db psql -qU postgres < load/seed.sql
           sh judge/run.sh > judge.log 2>&1 &
-          . ./.env
-          api() { curl -fsS "http://localhost:4000/api/submissions$1" -H "Authorization: Bearer $API_TOKEN" "${@:2}"; }
-          id=$(api "" -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" -H 'Content-Type: application/json' \
+          api() { curl -fsS -b jar -c jar -H 'Content-Type: application/json' "http://localhost:4000/api/$1" "${@:2}"; }
+          login=$(api auth/email -d '{"email":"setter@example.com"}' | jq -r .id)
+          code=$(curl -fsS --retry 5 --retry-all-errors http://localhost:8025/api/v1/message/latest | jq -r .Subject | cut -c1-6)
+          api auth/email/verify -d "{\"id\":\"$login\",\"code\":\"$code\"}"
+          id=$(api submissions -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
             -d '{"problem":"sum","language":"python","source":"print(sum(map(int, input().split())))"}' | jq -r .id)
           for _ in $(seq 60); do
-            result=$(api "/$id")
+            result=$(api "submissions/$id")
             [ "$(jq -r .status <<<"$result")" = done ] && break
             sleep 1
           done

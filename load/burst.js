@@ -1,5 +1,5 @@
 // Everyone submits at the same moment, as at the end of a contest, and waits for a verdict.
-// PEOPLE=120 API_URL=http://localhost:4000 API_TOKEN=... k6 run load/burst.js
+// PEOPLE=120 API_URL=http://localhost:4000 TOKEN=... k6 run load/burst.js
 import http from 'k6/http';
 import { check, fail, sleep } from 'k6';
 import { Trend } from 'k6/metrics';
@@ -7,7 +7,6 @@ import { uuidv4 } from 'https://jslib.k6.io/k6-utils/1.6.0/index.js';
 
 const people = Number(__ENV.PEOPLE || 120);
 const url = `${__ENV.API_URL}/api/submissions`;
-const headers = { Authorization: `Bearer ${__ENV.API_TOKEN}`, 'Content-Type': 'application/json' };
 const wait = new Trend('time_to_verdict', true);
 
 const programs = [
@@ -25,6 +24,7 @@ export const options = {
 
 export default function () {
   const start = Date.now();
+  const headers = { Cookie: `session=${__ENV.TOKEN}-${__VU}`, 'Content-Type': 'application/json' }; // from load/people.sql
   const [language, source] = programs[__VU % programs.length];
   const res = http.post(url, JSON.stringify({ problem: 'sum', language, source }), { headers: { ...headers, 'Idempotency-Key': uuidv4() } });
   if (!check(res, { queued: (r) => r.status === 202 })) fail(res.body);
