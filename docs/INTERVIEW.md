@@ -48,3 +48,25 @@ threads before any program starts.
 **5. Why must the program's output never appear in the result?**
 A program can print its input, and that input is a hidden test. The result only gives the verdict and the
 test number. The container never receives the expected output at all, so a program cannot find it.
+
+## Phase 2
+
+**1. How does email sign-in resist guessing?** (`api/src/auth.ts`)
+A code has 8 digits, lasts 10 minutes, allows 5 tries and works once. The try is counted before the code is
+compared, so many guesses at the same moment gain nothing. New codes are limited too.
+
+**2. Why store a hash of the session token?**
+Someone who gets a copy of the database cannot sign in with it. A fast hash is enough here, because the token
+is 32 random bytes and cannot be guessed. A password would need a slow hash.
+
+**3. What is the `state` value in GitHub sign-in for?**
+Without it, an attacker could make your browser finish the attacker's sign-in, and you would work in their
+account. The value is in your cookie and in the address, and both must match.
+
+**4. How do you know hidden tests never reach the browser?**
+The public route selects only samples, so the data never leaves the database. Tests ask as a visitor, a student,
+another setter and the author, and search every answer for the hidden text.
+
+**5. The answer to a submission is lost. The student clicks again. What happens?** (`web/src/Solve.tsx`)
+The page reuses the same key for the same code, and the database allows one row per person and key. The second
+request gets the first submission back. A browser test cuts the connection to prove it.

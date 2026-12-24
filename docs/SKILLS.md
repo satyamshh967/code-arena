@@ -5,6 +5,10 @@ Checked 24 December 2026, at the start of phase 0. Repeat at the start of each p
 Phase 1 used `postgresql-table-design`, `api-and-interface-design`, `docker-build-strategies`,
 `golang-concurrency`, `golang-testing`, `k6` and `github-actions-hardening`. Nothing new was installed.
 
+Phase 2 used `nodejs-backend-patterns`, `security-review`, `impeccable`, `vercel-react-best-practices`,
+`accessibility` and `playwright-best-practices`. Nothing new was installed. `impeccable`'s round of picking
+from several designs was skipped, because the look was already chosen.
+
 Looked in: the session's skill list, `~/.claude/skills`, `~/.agents/skills`, installed plugins.
 This project has no `.claude/skills` folder yet.
 
