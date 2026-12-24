@@ -12,7 +12,8 @@ const env = z.object({
   PORT: z.coerce.number().int().default(4000),
 }).parse(process.env);
 
-const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
+// Without these limits, requests hang for minutes when the database cannot be reached.
+const pool = new pg.Pool({ connectionString: env.DATABASE_URL, connectionTimeoutMillis: 5000, query_timeout: 10_000 });
 pool.on('error', (err) => console.error(JSON.stringify({ time: new Date().toISOString(), error: err.message })));
 await migrate(pool);
 
