@@ -5,7 +5,7 @@ import toast from 'react-hot-toast';
 import { LANGUAGES } from '../../utils/constants';
 import { generateUsername } from '../../utils/helpers';
 import { getUsername, setUsername as saveUsername } from '../../utils/storage';
-import { Sparkles, Dices, ArrowRight, ShieldCheck } from 'lucide-react';
+import { Sparkles, Dices, ArrowRight, ShieldCheck, Globe } from 'lucide-react';
 
 const CreateRoom = ({ selectedLanguage, onLanguageChange }) => {
   const [name, setName] = useState('');
@@ -14,6 +14,7 @@ const CreateRoom = ({ selectedLanguage, onLanguageChange }) => {
   const language = selectedLanguage !== undefined ? selectedLanguage : internalLanguage;
   const setLanguage = onLanguageChange || setInternalLanguage;
   const [isInterview, setIsInterview] = useState(false);
+  const [isPublic, setIsPublic] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const navigate = useNavigate();
 
@@ -33,7 +34,7 @@ const CreateRoom = ({ selectedLanguage, onLanguageChange }) => {
     setIsLoading(true);
     try {
       saveUsername(username.trim().slice(0, 32) || generateUsername());
-      const room = await api.createRoom({ name: name.trim(), language, isInterview });
+      const room = await api.createRoom({ name: name.trim(), language, isInterview, isPublic: isPublic && !isInterview });
       toast.success('Room created successfully! 🎉');
       navigate(`/room/${room.id || room.roomId}`);
     } catch (err) {
@@ -131,6 +132,26 @@ const CreateRoom = ({ selectedLanguage, onLanguageChange }) => {
           checked={isInterview} 
           onChange={e => setIsInterview(e.target.checked)} 
           style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--accent)' }}
+        />
+      </div>
+
+      <div style={{ background: '#141418', border: '1px solid var(--border)', borderRadius: '6px', padding: '0.75rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', opacity: isInterview ? 0.5 : 1 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <Globe size={16} color="var(--accent)" />
+          <div>
+            <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)' }}>List in Live Rooms</div>
+            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+              {isInterview ? 'Interview rooms are always private' : 'Anyone on the home page can find and join it'}
+            </div>
+          </div>
+        </div>
+        <input
+          type="checkbox"
+          checked={isPublic && !isInterview}
+          disabled={isInterview}
+          onChange={e => setIsPublic(e.target.checked)}
+          aria-label="List this room publicly"
+          style={{ width: '16px', height: '16px', cursor: isInterview ? 'not-allowed' : 'pointer', accentColor: 'var(--accent)' }}
         />
       </div>
 

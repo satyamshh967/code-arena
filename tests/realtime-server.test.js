@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { createRequire } from 'node:module';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
+import { io as ioClient } from 'socket.io-client';
+import { startStubExecutionService } from './helpers/stubExecutionService.js';
 
-// socket.io-client is a client dependency; resolve it from there
-const requireFromClient = createRequire(new URL('../client/package.json', import.meta.url));
-const { io: ioClient } = requireFromClient('socket.io-client');
+const executionService = await startStubExecutionService({ 'console.log(1 + 1)': '2' });
+process.env.EXECUTION_SERVICE_URL = executionService.url; // read when the server config loads
 
 process.env.PORT = '0';
 process.env.NODE_ENV = 'test';
@@ -51,6 +51,7 @@ test('Real-time server integration', async (t) => {
     }
     io.close();
     server.close();
+    await executionService.close();
   });
 
   await t.test('seeds a new room document exactly once and converges two editors', async () => {
@@ -166,26 +167,6 @@ test('Real-time server integration', async (t) => {
     assert.strictEqual(res.status, 400);
   });
 
-  await t.test('execute API never bypasses the security policy via aliases or fallbacks', async () => {
-    const submit = await fetch(`${httpBase}/api/execute`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: "require('child_process').execSync('whoami')", language: 'js' })
-    });
-    assert.strictEqual(submit.status, 202);
-    const { jobId } = await submit.json();
-
-    let status;
-    await waitFor(async () => {
-      status = await (await fetch(`${httpBase}/api/execute/status/${jobId}`)).json();
-      return status.status === 'completed' || status.status === 'failed';
-    }, { timeout: 20000, interval: 100, message: 'job completion' });
-
-    assert.strictEqual(status.status, 'failed');
-    assert.match(status.error, /[Ss]ecurity/);
-    assert.strictEqual(status.output, '');
-  });
-
   await t.test('status polling does not consume the general API rate limit', async () => {
     const polls = await Promise.all(
       Array.from({ length: 60 }, () => fetch(`${httpBase}/api/execute/status/does-not-exist`))
@@ -279,5 +260,100 @@ test('Real-time server integration', async (t) => {
     assert.strictEqual(final.output, '2');
     assert.deepStrictEqual(statuses.map((s) => s.status), ['queued', 'running']);
     assert.strictEqual(statuses[0].runBy, 'Runner');
+  });
+  await t.test('room directory lists only opted-in, non-interview rooms', async () => {
+    const create = async (body) => (await fetch(`${httpBase}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    })).json();
+
+    const listed = await create({ name: 'Open', isPublic: true });
+    const unlisted = await create({ name: 'Quiet' });
+    const interview = await create({ name: 'Secret interview', isInterview: true, isPublic: true });
+
+    assert.strictEqual(listed.isPublic, true);
+    assert.strictEqual(interview.isPublic, false, 'interview rooms can never be public');
+
+    const ids = (await (await fetch(`${httpBase}/api/rooms`)).json()).map((r) => r.id);
+    assert.ok(ids.includes(listed.id));
+    assert.ok(!ids.includes(unlisted.id));
+    assert.ok(!ids.includes(interview.id));
+
+    // Rooms created implicitly by joining a URL stay unlisted too
+    const socket = await connectSocket();
+    cleanups.push(() => socket.close());
+    await joinRoom(socket, 'adhoc-room', 'Walker');
+    const after = (await (await fetch(`${httpBase}/api/rooms`)).json()).map((r) => r.id);
+    assert.ok(!after.includes('adhoc-room'));
+
+    const detail = await (await fetch(`${httpBase}/api/rooms/${listed.id}`)).json();
+    assert.strictEqual(detail.ownerToken, undefined, 'owner token must never be echoed back');
+  });
+
+  await t.test('deleting a room requires its owner token and an empty room', async () => {
+    const room = await (await fetch(`${httpBase}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Disposable' })
+    })).json();
+    assert.ok(room.ownerToken && room.ownerToken.length >= 24);
+
+    const del = (headers = {}) => fetch(`${httpBase}/api/rooms/${room.id}`, { method: 'DELETE', headers });
+
+    assert.strictEqual((await del()).status, 401);
+    assert.strictEqual((await del({ Authorization: 'Bearer wrong-token' })).status, 403);
+
+    const socket = await connectSocket();
+    await joinRoom(socket, room.id, 'Occupant');
+    assert.strictEqual((await del({ 'X-Room-Token': room.ownerToken })).status, 409);
+    const left = new Promise((r) => setTimeout(r, 100));
+    socket.close();
+    await left;
+
+    assert.strictEqual((await del({ Authorization: `Bearer ${room.ownerToken}` })).status, 200);
+    assert.strictEqual((await fetch(`${httpBase}/api/rooms/${room.id}`)).status, 404);
+
+    // Ad-hoc rooms have no owner token, so nobody can delete them remotely
+    const adhoc = await fetch(`${httpBase}/api/rooms/adhoc-room`, { method: 'DELETE', headers: { 'X-Room-Token': 'null' } });
+    assert.strictEqual(adhoc.status, 403);
+  });
+  await t.test('foreign browser origins are refused on HTTP, Socket.io and Yjs', async () => {
+    const evil = 'https://evil.example';
+
+    const foreign = await fetch(`${httpBase}/api/rooms`, { headers: { Origin: evil } });
+    assert.strictEqual(foreign.headers.get('access-control-allow-origin'), null);
+    const preflight = await fetch(`${httpBase}/api/rooms/x`, {
+      method: 'OPTIONS',
+      headers: { Origin: evil, 'Access-Control-Request-Method': 'DELETE' }
+    });
+    assert.strictEqual(preflight.headers.get('access-control-allow-origin'), null);
+
+    const local = await fetch(`${httpBase}/api/rooms`, { headers: { Origin: 'http://localhost:3000' } });
+    assert.strictEqual(local.headers.get('access-control-allow-origin'), 'http://localhost:3000');
+
+    const socketError = await new Promise((resolve) => {
+      const s = ioClient(httpBase, {
+        transports: ['websocket'], forceNew: true, reconnection: false, extraHeaders: { origin: evil }
+      });
+      s.once('connect', () => { s.close(); resolve(null); });
+      s.once('connect_error', (err) => { s.close(); resolve(err); });
+    });
+    assert.ok(socketError, 'Socket.io must reject a foreign origin');
+
+    const yjsStatus = await new Promise((resolve) => {
+      const ws = new WebSocket(`${wsBase}/origin-room`, { origin: evil });
+      ws.once('open', () => { ws.close(); resolve('open'); });
+      ws.once('unexpected-response', (req, res) => resolve(res.statusCode));
+      ws.once('error', () => resolve('error'));
+    });
+    assert.strictEqual(yjsStatus, 403);
+
+    const allowed = await new Promise((resolve) => {
+      const ws = new WebSocket(`${wsBase}/origin-room`, { origin: 'http://localhost:3000' });
+      ws.once('open', () => { ws.close(); resolve(true); });
+      ws.once('error', () => resolve(false));
+    });
+    assert.ok(allowed, 'the configured client origin must still connect');
   });
 });

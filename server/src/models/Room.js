@@ -14,6 +14,12 @@ class Room {
     this.createdAt = formatTimestamp();
     this.createdBy = null;
     this.isInterviewRoom = isInterviewRoom;
+    // Rooms are unlisted unless their creator opts in. Interview rooms are
+    // never listed, whatever the flag says.
+    this.isPublic = false;
+    // Secret handed to the creator over HTTP; required to delete the room.
+    // Rooms auto-created by joining a URL have none and cannot be deleted remotely.
+    this.ownerToken = null;
     this.interviewConfig = interviewConfig || {
       interviewer: null,
       candidate: null,
@@ -99,6 +105,11 @@ class RoomManager {
 
   getAll() {
     return Array.from(this.rooms.values());
+  }
+
+  /** Rooms safe to show in the public directory. */
+  getListed() {
+    return this.getAll().filter((room) => room.isPublic && !room.isInterviewRoom);
   }
 
   delete(id) {
