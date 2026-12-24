@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,12 +19,16 @@ import (
 	"time"
 )
 
-const idleWait = 250 * time.Millisecond
+const (
+	idleWait = 250 * time.Millisecond
+	maxWait  = time.Minute
+)
 
 var errLeaseLost = errors.New("another attempt owns this job")
 
 type worker struct {
 	name, runtime, api, token string
+	run                       string // different every time the worker starts
 	http                      http.Client
 }
 
@@ -33,13 +38,14 @@ func main() {
 	w := &worker{
 		name: os.Getenv("JUDGE_NAME"), runtime: os.Getenv("JUDGE_RUNTIME"),
 		api: strings.TrimRight(os.Getenv("API_URL"), "/"), token: os.Getenv("JUDGE_TOKEN"),
+		run:  rand.Text(),
 		http: http.Client{Timeout: 15 * time.Second},
 	}
 	if err != nil || slots < 1 || w.name == "" || w.runtime == "" || w.api == "" || w.token == "" {
 		slog.Error("set JUDGE_NAME, JUDGE_RUNTIME, JUDGE_SLOTS, API_URL and JUDGE_TOKEN")
 		os.Exit(1)
 	}
-	if err := removeLeftovers(w.name); err != nil {
+	if err := w.removeLeftovers(); err != nil {
 		slog.Error("Docker is not usable", "error", err)
 		os.Exit(1)
 	}
@@ -48,6 +54,14 @@ func main() {
 	stopping, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	slog.Info("judge started", "name", w.name, "runtime", w.runtime, "slots", slots)
+	// Not only at the start: Docker may still be creating a container for a worker that just died.
+	go func() {
+		for range time.Tick(10 * time.Second) {
+			if err := w.removeLeftovers(); err != nil {
+				slog.Error("could not remove old containers", "error", err)
+			}
+		}
+	}()
 	var wg sync.WaitGroup
 	for range slots {
 		wg.Go(func() { w.loop(stopping) })
@@ -56,26 +70,44 @@ func main() {
 }
 
 func (w *worker) loop(stopping context.Context) {
+	failures := 0
 	for stopping.Err() == nil {
 		var j job
-		found, err := w.post(stopping, "/api/judge/claims", struct{}{}, &j)
-		if err == nil && found {
-			w.handle(j)
-			continue
-		}
 		wait := idleWait
-		if err != nil && stopping.Err() == nil {
-			slog.Error("could not ask for a job", "error", err)
+		found, err := w.post(stopping, "/api/judge/claims", struct{}{}, &j)
+		switch {
+		case err != nil:
+			if stopping.Err() == nil {
+				slog.Error("could not ask for a job", "error", err)
+			}
 			wait = 2 * time.Second
+		case found && w.handle(j):
+			failures = 0
+			continue
+		case found:
+			// Taking job after job while Docker is broken would use up all their attempts.
+			failures++
+			wait = min(2*time.Second<<min(failures-1, 5), maxWait)
 		}
-		select {
-		case <-stopping.Done():
-		case <-time.After(wait):
+		for {
+			select {
+			case <-stopping.Done():
+				return
+			case <-time.After(wait):
+			}
+			if failures == 0 {
+				break
+			}
+			if _, err := docker("version"); err == nil {
+				break
+			}
+			slog.Error("waiting for Docker")
 		}
 	}
 }
 
-func (w *worker) handle(j job) {
+// handle reports false if the judge failed, whatever the submission did.
+func (w *worker) handle(j job) bool {
 	log := slog.With("judging", j.ID, "attempt", j.Attempt, "language", j.Language)
 	start := time.Now()
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -86,17 +118,17 @@ func (w *worker) handle(j job) {
 	if err != nil {
 		// Report nothing. The lease runs out and the job is tried again.
 		log.Error("judging failed", "error", err, "cause", context.Cause(ctx))
-		return
+		return errors.Is(context.Cause(ctx), errLeaseLost)
 	}
 	for {
 		_, err = w.post(ctx, "/api/judge/jobs/"+j.ID+"/result", r, nil)
 		if err == nil {
 			log.Info("judged", "verdict", r.Verdict, "cpuMs", r.CPUMs, "memoryKb", r.MemoryKB, "tookMs", time.Since(start).Milliseconds())
-			return
+			return true
 		}
 		log.Error("could not report the verdict", "error", err)
 		if errors.Is(err, errLeaseLost) || ctx.Err() != nil || time.Since(start) > 10*time.Minute {
-			return
+			return true
 		}
 		time.Sleep(time.Second)
 	}

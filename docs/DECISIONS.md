@@ -70,7 +70,7 @@ One section per phase: the choice, the alternatives, why, and what would break a
 
 ### 8. CPU time decides, with a clock as the backstop
 
-- **Choice:** time limit on CPU time, summed over all the program's processes. A wall clock limit of
+- **Choice:** time limit on CPU time, read from the whole container's total. A wall clock limit of
   twice that plus one second catches programs that sleep.
 - **Alternatives:** wall clock only.
 - **Why:** on a busy judge, a correct program takes longer by the clock but not in CPU time. The same
@@ -94,3 +94,12 @@ One section per phase: the choice, the alternatives, why, and what would break a
 - **Alternatives:** report a runtime error straight away.
 - **Why:** a wrong verdict costs trust. A submission that kills judges must also not loop for ever.
 - **At 100x:** watch the number of judge errors, because each one holds a slot three times.
+
+### 11. Measure the container, not the processes
+
+- **Choice:** time and memory come from the container's own totals, minus what the runner uses.
+- **Alternatives:** add up the program's processes, which was the first version.
+- **Why:** a security review found two ways around the first version: burn time in children that end before
+  anyone looks, or keep data in a file in memory. Both are now tests.
+- **Limit:** memory is read every 10 ms, so a shorter peak can be missed. The container's 1 GB cap still holds.
+- **At 100x:** nothing changes.

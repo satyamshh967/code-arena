@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/satyamshh967/code-arena/judge/proto"
 )
@@ -50,7 +51,13 @@ func (w *worker) judge(ctx context.Context, j job) (result, error) {
 	if !ok || len(j.Tests) == 0 {
 		return r, fmt.Errorf("cannot judge language %q with %d tests", j.Language, len(j.Tests))
 	}
-	box, err := startSandbox(ctx, w.runtime, w.name, fmt.Sprintf("judge-%s-%s-%d", w.name, j.ID, j.Attempt), lang.image)
+	limitMs := j.TimeLimitMs * lang.timeFactor
+	wallMs := 2*limitMs + 1000
+	// Without this, a Docker that stops answering would hold the job for ever.
+	longest := time.Duration(2*compileMs+len(j.Tests)*wallMs)*time.Millisecond + 2*time.Minute
+	ctx, cancel := context.WithTimeout(ctx, longest)
+	defer cancel()
+	box, err := w.startSandbox(ctx, fmt.Sprintf("judge-%s-%s-%d", w.name, j.ID, j.Attempt), lang.image)
 	if err != nil {
 		return r, err
 	}
@@ -71,11 +78,10 @@ func (w *worker) judge(ctx context.Context, j job) (result, error) {
 		return r, nil
 	}
 
-	limitMs := j.TimeLimitMs * lang.timeFactor
 	for i, t := range j.Tests {
 		res, err := box.run(proto.Request{
 			UID: proto.RunUID, Args: lang.run(j.MemoryLimitMB), Stdin: []byte(t.Input),
-			CPUMs: limitMs, WallMs: 2*limitMs + 1000, MemoryKB: (j.MemoryLimitMB + lang.extraMB) << 10, OutputBytes: maxOutput,
+			CPUMs: limitMs, WallMs: wallMs, MemoryKB: (j.MemoryLimitMB + lang.extraMB) << 10, OutputBytes: maxOutput,
 		})
 		if errors.Is(err, errOutOfMemory) {
 			res.Killed = proto.KilledMemory
@@ -106,7 +112,7 @@ func verdict(lang language, res proto.Response, expected string) (string, string
 	case res.Signal != 0:
 		return "runtime_error", "Stopped by a signal: " + syscall.Signal(res.Signal).String()
 	case res.ExitCode != 0:
-		return "runtime_error", fmt.Sprintf("Exit code %d", res.ExitCode)
+		return "runtime_error", "Exited with an error" // the code itself could spell out a hidden test
 	case !sameOutput(string(res.Output), expected):
 		return "wrong_answer", ""
 	}
@@ -115,13 +121,17 @@ func verdict(lang language, res proto.Response, expected string) (string, string
 
 // sameOutput ignores spaces at the end of a line and empty lines at the end, as contest judges usually do.
 func sameOutput(got, want string) bool {
-	return trimLines(got) == trimLines(want)
-}
-
-func trimLines(s string) string {
-	lines := strings.Split(s, "\n")
-	for i := range lines {
-		lines[i] = strings.TrimRight(lines[i], " \t\r")
+	const space = " \t\r"
+	got, want = strings.TrimRight(got, space+"\n"), strings.TrimRight(want, space+"\n")
+	// Line by line, because splitting 16 MB of empty lines would take 256 MB of memory.
+	for more := true; more; {
+		var a, b string
+		var moreWant bool
+		a, got, more = strings.Cut(got, "\n")
+		b, want, moreWant = strings.Cut(want, "\n")
+		if more != moreWant || strings.TrimRight(a, space) != strings.TrimRight(b, space) {
+			return false
+		}
 	}
-	return strings.TrimRight(strings.Join(lines, "\n"), "\n")
+	return true
 }

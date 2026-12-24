@@ -1,5 +1,6 @@
 #!/bin/sh
 # Builds and starts the judge against the local API. Set JUDGE_RUNTIME=runsc to use gVisor.
+# Two judges on one machine need different JUDGE_NAMEs: at the start, each removes containers with its own name.
 set -eu
 cd "$(dirname "$0")"
 . ../.env

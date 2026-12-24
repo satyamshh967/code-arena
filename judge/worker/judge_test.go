@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/satyamshh967/code-arena/judge/proto"
@@ -18,6 +19,8 @@ func TestSameOutput(t *testing.T) {
 		"missing line":           {"1\n\n2", "1\n2", false},
 		"leading space":          {" 1", "1", false},
 		"both empty":             {"", "\n", true},
+		"extra line":             {"1\n2", "1", false},
+		"empty first line":       {"\n1", "1", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if sameOutput(c.got, c.want) != c.same {
@@ -50,5 +53,12 @@ func TestVerdict(t *testing.T) {
 				t.Fatalf("got %s, want %s", got, c.want)
 			}
 		})
+	}
+}
+
+func TestSameOutputNeedsNoMemory(t *testing.T) {
+	lines := strings.Repeat("\n", 16<<20) + "x"
+	if n := testing.AllocsPerRun(1, func() { sameOutput(lines, lines) }); n != 0 {
+		t.Fatalf("%v allocations", n)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/satyamshh967/code-arena/judge/proto"
@@ -29,14 +30,14 @@ type sandbox struct {
 }
 
 // startSandbox starts one locked-down container for one submission.
-func startSandbox(ctx context.Context, runtime, owner, name, image string) (*sandbox, error) {
+func (w *worker) startSandbox(ctx context.Context, name, image string) (*sandbox, error) {
 	s := &sandbox{name: name}
 	pids := "64"
-	if runtime == "runsc" {
+	if w.runtime == "runsc" {
 		pids = "1024" // gVisor needs threads of its own, and the runner sets the limit inside
 	}
-	s.cmd = exec.CommandContext(ctx, "docker", "run", "--interactive", "--name", name, "--label", "codearena.judge="+owner,
-		"--runtime", runtime, "--pull", "never", "--log-driver", "none",
+	s.cmd = exec.CommandContext(ctx, "docker", "run", "--interactive", "--name", name, "--label", "codearena.judge="+w.name, "--label", "codearena.run="+w.run,
+		"--runtime", w.runtime, "--pull", "never", "--log-driver", "none",
 		"--network", "none", "--ipc", "none", "--read-only",
 		"--tmpfs", fmt.Sprintf("/work:exec,nosuid,nodev,size=64m,nr_inodes=1000,mode=755,uid=%d,gid=%d", proto.CompileUID, proto.CompileUID),
 		"--tmpfs", "/tmp:ro,size=4k,mode=555", // gVisor adds a writable /tmp if there is none
@@ -46,6 +47,7 @@ func startSandbox(ctx context.Context, runtime, owner, name, image string) (*san
 		"--ulimit", "core=0", "--ulimit", "nofile=256", "--ulimit", "stack=268435456",
 		image)
 	s.cmd.Stderr = &s.log
+	s.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // Ctrl-C stops the worker, not the jobs it is finishing
 	var err error
 	if s.in, err = s.cmd.StdinPipe(); err != nil {
 		return nil, err
@@ -86,14 +88,20 @@ func (s *sandbox) close() {
 	s.cmd.Wait()
 }
 
-// removeLeftovers deletes containers that an earlier run of this worker left behind when it crashed.
-func removeLeftovers(owner string) error {
-	ids, err := docker("ps", "--all", "--quiet", "--filter", "label=codearena.judge="+owner)
-	if err != nil || ids == "" {
+// removeLeftovers deletes containers from earlier runs of this worker that crashed.
+func (w *worker) removeLeftovers() error {
+	list, err := docker("ps", "--all", "--filter", "label=codearena.judge="+w.name, "--format", `{{.ID}} {{.Label "codearena.run"}}`)
+	if err != nil {
 		return err
 	}
-	_, err = docker(append([]string{"rm", "--force"}, strings.Fields(ids)...)...)
-	return err
+	for line := range strings.Lines(list) {
+		if id, run, _ := strings.Cut(strings.TrimSpace(line), " "); run != w.run {
+			if _, err := docker("rm", "--force", id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func docker(args ...string) (string, error) {

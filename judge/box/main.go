@@ -19,12 +19,7 @@ import (
 	"github.com/satyamshh967/code-arena/judge/proto"
 )
 
-const (
-	pollEvery  = 10 * time.Millisecond
-	ticksPerMs = 10 // /proc reports CPU time in 10 ms ticks
-)
-
-var pageKB = os.Getpagesize() / 1024
+const pollEvery = 10 * time.Millisecond
 
 func main() {
 	if os.Getpid() != 1 {
@@ -32,6 +27,7 @@ func main() {
 	}
 	reserveThreads()
 	limitProcesses()
+	blockLeftovers()
 	in, out := json.NewDecoder(bufio.NewReader(os.Stdin)), json.NewEncoder(os.Stdout)
 	for {
 		var req proto.Request
@@ -80,7 +76,7 @@ func limitProcesses() {
 }
 
 func run(req proto.Request) proto.Response {
-	oomBefore := oomKills()
+	oomBefore, before := oomKills(), measure()
 	stdinR, stdinW, err1 := os.Pipe()
 	stdoutR, stdoutW, err2 := os.Pipe()
 	null, err3 := os.OpenFile("/dev/null", os.O_WRONLY, 0)
@@ -131,18 +127,19 @@ func run(req proto.Request) proto.Response {
 	}()
 
 	stop, watched := make(chan struct{}), make(chan struct{})
-	var peakCPU, peakKB int
+	var peakKB int
 	go func() {
 		defer close(watched)
 		tick := time.NewTicker(pollEvery)
 		defer tick.Stop()
 		for {
-			cpu, kb := usage()
-			peakCPU, peakKB = max(peakCPU, cpu), max(peakKB, kb)
+			now := measure()
+			kb := now.memoryKB - before.memoryKB
+			peakKB = max(peakKB, kb)
 			switch {
 			case kb > req.MemoryKB:
 				kill(proto.KilledMemory)
-			case cpu > req.CPUMs || time.Since(start) > time.Duration(req.WallMs)*time.Millisecond:
+			case now.cpuMs-before.cpuMs > req.CPUMs || time.Since(start) > time.Duration(req.WallMs)*time.Millisecond:
 				kill(proto.KilledTime)
 			}
 			select {
@@ -157,8 +154,7 @@ func run(req proto.Request) proto.Response {
 	ended := false
 	for {
 		var status syscall.WaitStatus
-		var ru syscall.Rusage
-		got, err := syscall.Wait4(-1, &status, 0, &ru)
+		got, err := syscall.Wait4(-1, &status, 0, nil)
 		if err == syscall.EINTR {
 			continue
 		}
@@ -169,7 +165,7 @@ func run(req proto.Request) proto.Response {
 			log.Fatal(err)
 		}
 		if got == pid {
-			res.ExitCode, res.CPUMs, res.MemoryKB = status.ExitStatus(), int(ru.Utime.Nano()+ru.Stime.Nano())/1e6, int(ru.Maxrss)
+			res.ExitCode = status.ExitStatus()
 			if status.Signaled() {
 				res.Signal = int(status.Signal())
 			}
@@ -184,7 +180,7 @@ func run(req proto.Request) proto.Response {
 	}
 
 	res.Output = <-output
-	res.CPUMs, res.MemoryKB = max(res.CPUMs, peakCPU), max(res.MemoryKB, peakKB)
+	res.CPUMs, res.MemoryKB = max(0, measure().cpuMs-before.cpuMs), peakKB
 	why, _ := killed.Load().(proto.Killed)
 	switch {
 	case why != "":
@@ -197,46 +193,62 @@ func run(req proto.Request) proto.Response {
 	return res
 }
 
-// usage adds up CPU time and memory of every process except this one.
-func usage() (cpuMs, memoryKB int) {
-	dir, err := os.Open("/proc")
-	if err != nil {
-		return 0, 0
+type usage struct{ cpuMs, memoryKB int }
+
+// measure reads the totals of the whole container and takes off what this program uses itself. Adding up processes
+// would miss children that already ended, and memory that belongs to no process, such as files in memory.
+func measure() usage {
+	var self syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &self); err != nil {
+		log.Fatal(err)
 	}
-	defer dir.Close()
-	names, _ := dir.Readdirnames(-1)
-	for _, name := range names {
-		if name == "1" || name[0] < '0' || name[0] > '9' {
-			continue
-		}
-		b, err := os.ReadFile("/proc/" + name + "/stat")
-		if err != nil {
-			continue // it just ended
-		}
-		cpu, kb := parseStat(string(b))
-		cpuMs, memoryKB = cpuMs+cpu, memoryKB+kb
+	statm := strings.Fields(read("/proc/self/statm"))
+	selfKB := number(statm[1]) * os.Getpagesize() / 1024
+
+	var cpuUs, memory int
+	if _, err := os.Stat("/sys/fs/cgroup/cpu.stat"); err == nil {
+		cpuUs = field(read("/sys/fs/cgroup/cpu.stat"), "usage_usec")
+		stat := read("/sys/fs/cgroup/memory.stat")
+		memory = field(stat, "anon") + field(stat, "shmem")
+	} else { // gVisor
+		cpuUs = number(read("/sys/fs/cgroup/cpuacct/cpuacct.usage")) / 1000
+		memory = number(read("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
 	}
-	return cpuMs, memoryKB
+	return usage{cpuUs/1000 - int(self.Utime.Nano()+self.Stime.Nano())/1e6, memory/1024 - selfKB}
 }
 
-// parseStat reads /proc/<pid>/stat. The program picks its own name, so skip past the last bracket first.
-func parseStat(stat string) (cpuMs, memoryKB int) {
-	f := strings.Fields(stat[strings.LastIndexByte(stat, ')')+1:])
-	if len(f) < 22 {
-		return 0, 0
+// These stop the program if a number is missing: running without a limit is worse than not running.
+func read(file string) string {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		log.Fatal(err)
 	}
-	n := func(i int) int { v, _ := strconv.Atoi(f[i]); return v }
-	return (n(11) + n(12)) * ticksPerMs, n(21) * pageKB
+	return string(b)
+}
+
+func number(s string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		log.Fatal(err)
+	}
+	return n
+}
+
+func field(stat, name string) int {
+	for line := range strings.Lines(stat) {
+		if v, ok := strings.CutPrefix(line, name+" "); ok {
+			return number(v)
+		}
+	}
+	log.Fatal("no ", name, " in the container's statistics")
+	return 0
 }
 
 // oomKills counts kernel out-of-memory kills. gVisor has no such file: there the whole container dies instead.
 func oomKills() int {
-	b, _ := os.ReadFile("/sys/fs/cgroup/memory.events")
-	for line := range strings.Lines(string(b)) {
-		if v, ok := strings.CutPrefix(line, "oom_kill "); ok {
-			n, _ := strconv.Atoi(strings.TrimSpace(v))
-			return n
-		}
+	b, err := os.ReadFile("/sys/fs/cgroup/memory.events")
+	if err != nil {
+		return 0
 	}
-	return 0
+	return field(string(b), "oom_kill")
 }

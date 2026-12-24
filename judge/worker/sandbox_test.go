@@ -5,14 +5,23 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func judgeAll(t *testing.T, lang, source string, tests ...test) result {
+	t.Helper()
+	return judgeWith(t, 128, lang, source, tests...)
+}
+
+func judgeWith(t *testing.T, memoryMB int, lang, source string, tests ...test) result {
 	t.Helper()
 	runtime := os.Getenv("JUDGE_RUNTIME")
 	if runtime == "" {
@@ -20,7 +29,7 @@ func judgeAll(t *testing.T, lang, source string, tests ...test) result {
 	}
 	w := &worker{name: "test-" + runtime, runtime: runtime}
 	id := strings.NewReplacer("/", "-", "+", "p", " ", "-", "#", "-").Replace(t.Name())
-	r, err := w.judge(context.Background(), job{ID: id, Attempt: 1, Language: lang, Source: source, TimeLimitMs: 1000, MemoryLimitMB: 128, Tests: tests})
+	r, err := w.judge(context.Background(), job{ID: id, Attempt: 1, Language: lang, Source: source, TimeLimitMs: 1000, MemoryLimitMB: memoryMB, Tests: tests})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +130,9 @@ blocked("kill the runner", lambda: os.kill(1, 9))
 blocked("chroot", lambda: os.chroot("/work"))
 blocked("write to the runner", lambda: open("/proc/1/fd/1", "w"))
 if libc.mount(b"none", b"/tmp", b"tmpfs", 0, None) == 0: print("ESCAPED mount")
+for name, args in (("shmget", (0, 4096, 0o1600)), ("msgget", (0, 0o1600)), ("semget", (0, 1, 0o1600))):
+    if getattr(libc, name)(*args) != -1: print("ESCAPED", name, "outlives the program")
+if libc.syscall(240, b"q", 0o102, 0o600, None) != -1: print("ESCAPED mq_open")
 if libc.ptrace(16, 1, 0, 0) == 0: print("ESCAPED ptrace")
 for line in open("/proc/self/status"):
     if line.startswith(("CapEff", "CapPrm", "CapInh", "CapAmb")) and int(line.split()[1], 16): print("ESCAPED", line)
@@ -187,22 +199,86 @@ func TestBombs(t *testing.T) {
 
 func TestLeftoversAreRemoved(t *testing.T) {
 	runtime := os.Getenv("JUDGE_RUNTIME")
-	owner := "leftover-" + runtime
-	s, err := startSandbox(context.Background(), runtime, owner, "judge-"+owner, "codearena-python")
-	if err != nil {
-		t.Fatal(err)
+	dead := &worker{name: "leftover-" + runtime, runtime: runtime, run: "1"}
+	alive := &worker{name: dead.name, runtime: runtime, run: "2"}
+	running := func() string {
+		ids, err := docker("ps", "--filter", "label=codearena.judge="+dead.name, "--format", "{{.Names}}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
 	}
-	defer s.close()
+	for _, w := range []*worker{dead, alive} {
+		s, err := w.startSandbox(context.Background(), "judge-"+w.name+"-"+w.run, "codearena-python")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.close()
+	}
 	for range 50 { // docker run returns before the container exists
-		if ids, _ := docker("ps", "--quiet", "--filter", "label=codearena.judge="+owner); ids != "" {
+		if strings.Count(running(), "judge-") == 2 {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if err := removeLeftovers(owner); err != nil {
+	if err := alive.removeLeftovers(); err != nil {
 		t.Fatal(err)
 	}
-	if ids, _ := docker("ps", "--all", "--quiet", "--filter", "label=codearena.judge="+owner); ids != "" {
-		t.Fatal("still there: ", ids)
+	if got, want := running(), "judge-"+alive.name+"-2"; got != want {
+		t.Fatalf("running: %q, want only %q", got, want)
+	}
+}
+
+func TestLimitsCannotBeDodged(t *testing.T) {
+	for name, c := range map[string]struct{ source, want string }{
+		"time in children nobody waits for": {`
+import os, signal, time
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+for _ in range(4):
+    r, w = os.pipe()
+    if os.fork() == 0:
+        while time.process_time() < 1.2: pass
+        os._exit(0)
+    os.close(w); os.read(r, 1)`, "time_limit"},
+		"memory in a file": {`
+import os, time
+f = os.memfd_create("x")
+for _ in range(300): os.write(f, b"1" * (1 << 20))
+time.sleep(0.2)`, "memory_limit"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := judgeAll(t, "python", c.source, test{"", ""})
+			t.Logf("%s, %d ms, %d KB", r.Verdict, r.CPUMs, r.MemoryKB)
+			if r.Verdict != c.want {
+				t.Fatalf("got %s, want %s", r.Verdict, c.want)
+			}
+		})
+	}
+}
+
+// The runner holds the input and output in memory. That must not count against the program.
+func TestBigInputWithLittleMemory(t *testing.T) {
+	const copyAll = "#include <cstdio>\nint main() { static char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, stdin))) fwrite(b, 1, n, stdout); }"
+	big := strings.Repeat("0123456789abcde\n", 15<<16)
+	r := judgeWith(t, 16, "cpp", copyAll, test{big, big}, test{"1", "1"}, test{big, big})
+	t.Logf("%s, %d ms, %d KB", r.Verdict, r.CPUMs, r.MemoryKB)
+	if r.Verdict != "accepted" || r.MemoryKB > 16<<10 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestBrokenJudgeDoesNotUseUpTheQueue(t *testing.T) {
+	var claims atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		id := claims.Add(1)
+		json.NewEncoder(w).Encode(job{ID: fmt.Sprint("broken-", id), Attempt: 1, LeaseSeconds: 30, Language: "python", Tests: []test{{}}})
+	}))
+	defer api.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	(&worker{name: "broken", runtime: "no-such-runtime", api: api.URL}).loop(ctx)
+	if n := claims.Load(); n > 2 {
+		t.Fatalf("took %d jobs in 5 seconds", n)
 	}
 }
