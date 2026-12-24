@@ -47,3 +47,26 @@ PEOPLE=120 API_URL=http://localhost:4000 k6 run load/burst.js
 
 **How:** Edge at 360 px, slowed through its developer tools to 1.6 Mbit/s, 150 ms delay and a 4 times slower
 processor. The server ran on the same laptop. Real phones and INP are not measured yet.
+
+## A whole contest with 300 people
+
+24 December 2026, phase 3. A one-minute contest with one small problem. Everyone joins, reads it and sends one wrong
+attempt. Every 5 to 7 seconds they load the contest and the leaderboard and save a draft. In the last seconds, all 300
+send their solution. Every third submission is sent twice at the same moment.
+
+| Accepted | Stored | Judged once | Duplicates | Wrong verdicts | Final verdict: median, p95, last |
+|---|---|---|---|---|---|
+| 600 | 600 | 600 | 0 | 0 | 25.6 s, 45.1 s, 46.6 s |
+
+The API answered 13,220 requests: median 3 ms, p95 14 ms, slowest 107 ms, no errors. One run, on the same machine
+as above, with gVisor, 8 programs judged at a time, half Python and half C++. A real contest has larger tests and slower
+programs, so its verdicts will take longer.
+
+**Repeat it:** start the README quickstart with `JUDGE_SLOTS=8 JUDGE_RUNTIME=runsc`, add the people as above, then:
+
+```bash
+docker compose exec -T db psql -qtAU postgres -c "INSERT INTO contests (title, starts_at, ends_at) VALUES ('Load', now(), now() + interval '63 seconds') RETURNING id"
+docker compose exec -T db psql -qU postgres -c "INSERT INTO contest_problems SELECT 1, 1, id FROM problems WHERE slug = 'sum'"   # 1 is the id above
+CONTEST=1 PEOPLE=300 SECONDS=60 API_URL=http://localhost:4000 k6 run load/contest.js
+docker compose exec -T db psql -xU postgres -v contest=1 < load/check.sql
+```

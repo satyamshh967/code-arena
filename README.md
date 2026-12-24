@@ -1,13 +1,22 @@
 # CodeArena
 
 A platform for colleges to run live coding contests and mock interviews. **Work in progress:** there
-is no contest system yet and no live site.
+is no live site yet.
 
 It starts from [collab-code](https://github.com/satyamshh967/collab-code), a shared code editor, and
 will take ideas from [smart-interview](https://github.com/satyamshh967/smart-interview). The plan is
 in [docs/PLAN.md](docs/PLAN.md), and the reasons behind it are in [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## What works today
+
+**Contests**
+
+- The server's clock decides the start and the end. Problems stay hidden until the start, and practising one
+  gives no free tries while a contest uses it.
+- A leaderboard that updates every few seconds, with penalties, a freeze before the end, and a reveal.
+- Code is saved on the server while people type, so they can move to another computer.
+- Questions, answers and announcements appear while people are coding.
+- After a wrong test is fixed, a problem can be judged again. Results download as a spreadsheet.
 
 **Practice problems**
 
@@ -114,10 +123,9 @@ The two halves are not connected yet. See the target design in [docs/PLAN.md](do
 
 ## Roadmap
 
-1. Contests with a live leaderboard
-2. Deployment and a real contest
-3. Interview rooms
-4. Plagiarism detection and hints after a contest
+1. Deployment and a real contest
+2. Interview rooms
+3. Plagiarism detection and hints after a contest
 
 ## License
 

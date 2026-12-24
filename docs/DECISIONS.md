@@ -147,3 +147,50 @@ One section per phase: the choice, the alternatives, why, and what would break a
 - **Why:** it works on phones and with screen readers. It is still our largest file (245 KB compressed), so
   the text does not wait for it.
 - **At 100x:** nothing changes. It is a static file.
+
+## Phase 3
+
+### 17. The database's clock is the only clock
+
+- **Choice:** one SQL statement checks the contest time and saves the submission.
+- **Alternatives:** check the time in the API first, or trust the browser's countdown.
+- **Why:** a check that comes before the save can be out of date by the time it saves. Lab computers often have
+  a wrong clock, so the page only shows a countdown, corrected by the server's time.
+- **Limit:** a click in the last moment counts when it reaches the database, not when it was made.
+- **At 100x:** nothing changes, because it is still one row per submission.
+
+### 18. The leaderboard is worked out, never counted up
+
+- **Choice:** one function turns all attempts into the leaderboard. The result is kept for two seconds.
+- **Alternatives:** update each person's score when a verdict arrives.
+- **Why:** verdicts can arrive out of order, twice, or change after a rejudge. A stored score would need every
+  one of those cases handled. Working it out again cannot go wrong that way.
+- **At 100x:** reading every attempt every two seconds gets slow. Then keep one stored row per person and problem,
+  worked out by the same function.
+
+### 19. Browsers ask every few seconds, instead of a live connection
+
+- **Choice:** the leaderboard is asked for every 5 seconds and the contest every 10. An unchanged leaderboard
+  answers with "not changed".
+- **Alternatives:** WebSockets or server-sent events.
+- **Why:** college networks and proxies break long connections, usually on the day it matters. With asking, coming
+  back online needs no special code: the next question brings everything.
+- **Cost:** news can be 10 seconds late.
+- **At 100x:** put the leaderboard behind a CDN for a second or two, or change to server-sent events.
+
+### 20. Contest code is saved on the server
+
+- **Choice:** three seconds after typing, the code goes to the server. The browser's own copy wins only when the
+  server never got it.
+- **Alternatives:** the browser only, as in practice.
+- **Why:** the likely accident in a lab is a broken computer, and a copy inside it does not help.
+- **Limit:** with the same problem open on two computers at once, the last one to save wins.
+- **At 100x:** the most frequent write. Save less often, or move drafts to a store of their own.
+
+### 21. A rejudge adds a judging and never removes one
+
+- **Choice:** the old verdict counts until the new one is there. Rejudges wait behind live submissions, and a
+  judge failure never replaces a real verdict.
+- **Alternatives:** reset submissions to "waiting".
+- **Why:** resetting would make people lose solved problems on the leaderboard for minutes.
+- **At 100x:** nothing changes.
