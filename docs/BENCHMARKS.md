@@ -9,18 +9,19 @@ Python, C++, Java and JavaScript. Each program is correct, tiny, and runs 10 tes
 
 | Judged at a time | Per minute | Median wait | p95 wait | Last verdict | API p95 |
 |---|---|---|---|---|---|
-| 4 | 156 | 23.1 s | 43.2 s | 46.2 s | 7 ms |
-| 8 | 231 | 16.1 s | 29.1 s | 31.2 s | 29 ms |
+| 4 | 138 | 24.6 s | 49.1 s | 52.1 s | 21 ms |
+| 8 | 193 | 16.1 s | 34.2 s | 37.2 s | 28 ms |
 
-One run each. Every submission was accepted, with one verdict each. The wait is checked once a second.
+One run each, so expect some variation: an earlier version reached 156 and 231. Every submission was
+accepted, with one verdict each. The wait is checked once a second.
 
 **Machine:** laptop, Intel Core i9-14900HX, Ubuntu 26.04 in WSL2 with 32 threads and 7.6 GB of memory.
-Database, API, judge and k6 all ran on it.
+Database, API, judge and k6 all ran on it, on the host network.
 
 **What this does not show**
 
 - A rented server will be slower: this is a fast laptop processor.
-- Slow or heavy programs take longer. These use 17 to 142 ms of CPU time on average.
+- Slow or heavy programs take longer. These use 20 to 163 ms of CPU time on average.
 - The judge was not on a separate machine, so there was no network in between.
 
 **Repeat it** (Linux or WSL2, with gVisor installed):

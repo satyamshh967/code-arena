@@ -2,6 +2,9 @@
 
 Checked 24 December 2026, at the start of phase 0. Repeat at the start of each phase.
 
+Phase 1 used `postgresql-table-design`, `api-and-interface-design`, `docker-build-strategies`,
+`golang-concurrency`, `golang-testing`, `k6` and `github-actions-hardening`. Nothing new was installed.
+
 Looked in: the session's skill list, `~/.claude/skills`, `~/.agents/skills`, installed plugins.
 This project has no `.claude/skills` folder yet.
 
