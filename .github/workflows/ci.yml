@@ -81,3 +81,107 @@ jobs:
           ! nc -z -w 3 localhost 6379
       - if: failure()
         run: docker compose logs --no-color
+
+  # The new API on a real Postgres
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 30
+    env:
+      DATABASE_URL: postgres://postgres:ci-only@localhost:5432/postgres
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: api/package-lock.json
+      - run: npm ci
+      - run: npm run types
+      - run: npm test
+
+  # Every verdict, the escape tests and the crash tests, under plain Docker and under gVisor
+  judge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [runc, runsc]
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 30
+    env:
+      JUDGE_RUNTIME: ${{ matrix.runtime }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: judge/go.mod
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: api/package-lock.json
+      - name: Install gVisor
+        if: matrix.runtime == 'runsc'
+        run: |
+          curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/gvisor.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq runsc
+          sudo runsc install
+          sudo systemctl reload docker
+      - name: Format, vet, unit tests with the race detector
+        working-directory: judge
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet -tags integration ./...
+          go test -race ./...
+      - run: make -C judge images
+      - name: Verdicts and escape tests
+        working-directory: judge
+        run: go test -tags integration -count=1 -parallel 3 -v ./worker
+      - name: Crash tests
+        working-directory: api
+        env:
+          DATABASE_URL: postgres://postgres:ci-only@localhost:5432/postgres
+        run: |
+          npm ci
+          go build -C ../judge -race -o /tmp/judge-worker ./worker
+          JUDGE_BIN=/tmp/judge-worker npm run test:crash
+      - name: The README instructions for the judge
+        run: |
+          sh setup.sh
+          docker compose up -d --build --wait --wait-timeout 120
+          docker compose exec -T db psql -qU postgres < load/seed.sql
+          sh judge/run.sh > judge.log 2>&1 &
+          . ./.env
+          api() { curl -fsS "http://localhost:4000/api/submissions$1" -H "Authorization: Bearer $API_TOKEN" "${@:2}"; }
+          id=$(api "" -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" -H 'Content-Type: application/json' \
+            -d '{"problem":"sum","language":"python","source":"print(sum(map(int, input().split())))"}' | jq -r .id)
+          for _ in $(seq 60); do
+            result=$(api "/$id")
+            [ "$(jq -r .status <<<"$result")" = done ] && break
+            sleep 1
+          done
+          echo "$result"
+          test "$(jq -r .verdict <<<"$result")" = accepted || { cat judge.log; exit 1; }

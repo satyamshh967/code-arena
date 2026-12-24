@@ -1,0 +1,29 @@
+# The new API and its database. The judge runs outside Compose, as it will on its own machine.
+name: code-arena
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing, first use sh setup.sh}
+    volumes: [db:/var/lib/postgresql]
+    healthcheck:
+      test: pg_isready -h 127.0.0.1 -U postgres
+      interval: 2s
+      retries: 30
+  api:
+    build: api
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@db/postgres
+      API_TOKEN: ${API_TOKEN:?missing, first use sh setup.sh}
+      JUDGE_TOKEN: ${JUDGE_TOKEN:?missing, first use sh setup.sh}
+    ports: ["127.0.0.1:4000:4000"]
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: wget -qO- http://127.0.0.1:4000/health
+      interval: 2s
+      retries: 30
+volumes:
+  db:
