@@ -64,12 +64,11 @@ export const startExecutionWorker = async () => {
         // Notify job started
         await broadcastEvent(roomId, job.id, 'status', { status: 'running' });
 
-        // Security check
-        const securityCheck = validateCode(code, language);
-        if (!securityCheck.valid) {
+        const check = validateCode(code, language);
+        if (!check.valid) {
           const errRes = {
             output: '',
-            error: `Security policy violation: ${securityCheck.reason}`,
+            error: check.reason,
             exitCode: -1,
             executionTime: 0
           };

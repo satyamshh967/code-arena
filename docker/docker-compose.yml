@@ -2,9 +2,6 @@ services:
   redis:
     image: redis:7-alpine
     container_name: collab-redis
-    # Bound to localhost only: Redis has no password here
-    ports:
-      - "127.0.0.1:6379:6379"
     restart: unless-stopped
     command: redis-server --save "" --appendonly no
     healthcheck:
@@ -40,10 +37,7 @@ services:
     build:
       context: ../execution-service
     container_name: collab-execution-service
-    # Internal service that runs untrusted code: only the server should reach
-    # it (over collab-network). Published on localhost for debugging only.
-    ports:
-      - "127.0.0.1:3002:3002"
+    # Not published to the host: only the server may reach it, over collab-network
     environment:
       - PORT=3002
       - EXECUTION_SERVICE_TOKEN=${EXECUTION_SERVICE_TOKEN:-}

@@ -167,26 +167,6 @@ test('Real-time server integration', async (t) => {
     assert.strictEqual(res.status, 400);
   });
 
-  await t.test('execute API never bypasses the security policy via aliases or fallbacks', async () => {
-    const submit = await fetch(`${httpBase}/api/execute`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: "require('child_process').execSync('whoami')", language: 'js' })
-    });
-    assert.strictEqual(submit.status, 202);
-    const { jobId } = await submit.json();
-
-    let status;
-    await waitFor(async () => {
-      status = await (await fetch(`${httpBase}/api/execute/status/${jobId}`)).json();
-      return status.status === 'completed' || status.status === 'failed';
-    }, { timeout: 20000, interval: 100, message: 'job completion' });
-
-    assert.strictEqual(status.status, 'failed');
-    assert.match(status.error, /[Ss]ecurity/);
-    assert.strictEqual(status.output, '');
-  });
-
   await t.test('status polling does not consume the general API rate limit', async () => {
     const polls = await Promise.all(
       Array.from({ length: 60 }, () => fetch(`${httpBase}/api/execute/status/does-not-exist`))

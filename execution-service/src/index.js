@@ -41,9 +41,9 @@ app.post('/execute', async (req, res) => {
     return res.status(400).json({ error: 'Code and language are required' });
   }
 
-  const securityCheck = validateCode(code, language);
-  if (!securityCheck.valid) {
-    return res.status(400).json({ error: `Security validation failed: ${securityCheck.reason}` });
+  const check = validateCode(code, language);
+  if (!check.valid) {
+    return res.status(400).json({ error: check.reason });
   }
 
   try {

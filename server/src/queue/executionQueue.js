@@ -122,7 +122,7 @@ export const enqueueExecution = async ({ code, language, stdin = '', roomId = nu
         result = res.data;
       } catch (httpErr) {
         if (httpErr.response) {
-          // The service answered (e.g. 400 security violation): honour its verdict.
+          // The service answered (e.g. 400 unsupported language): honour its verdict.
           result = {
             output: '',
             error: httpErr.response.data?.error || `Execution service error (${httpErr.response.status})`,

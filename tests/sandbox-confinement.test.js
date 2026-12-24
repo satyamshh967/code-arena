@@ -44,20 +44,6 @@ test('Sandbox Confinement & Security Verification', async (t) => {
     assert.ok(result.output.includes('[Output truncated'), `Must contain truncation notice, but got: ${result.output.slice(-200)}`);
   });
 
-  await t.test('security policy rejects dangerous system command injections', () => {
-    const dangerousJs = "require('child_process').execSync('rm -rf /')";
-    const checkJs = validateCode(dangerousJs, 'javascript');
-    assert.strictEqual(checkJs.valid, false, 'Must reject child_process execution');
-
-    const dangerousPy = "import os\nos.system('curl http://malicious.com')";
-    const checkPy = validateCode(dangerousPy, 'python');
-    assert.strictEqual(checkPy.valid, false, 'Must reject os.system execution');
-
-    const dangerousJava = "Runtime.getRuntime().exec(\"bash -i\");";
-    const checkJava = validateCode(dangerousJava, 'java');
-    assert.strictEqual(checkJava.valid, false, 'Must reject Runtime.exec execution');
-  });
-
   await t.test('executes legitimate code safely with expected output', inDocker, async () => {
     const validJs = `
       function fib(n) {
@@ -71,22 +57,23 @@ test('Sandbox Confinement & Security Verification', async (t) => {
     assert.strictEqual(result.output.trim(), 'Fibonacci: 55');
   });
 
-  await t.test('security policy applies to language aliases (js/py) too', () => {
-    assert.strictEqual(validateCode("require('child_process')", 'js').valid, false);
-    assert.strictEqual(validateCode("require('node:fs')", 'JavaScript').valid, false);
-    assert.strictEqual(validateCode('import math, os', 'py').valid, false);
-    assert.strictEqual(validateCode('from os.path import join', 'python').valid, false);
+  await t.test('input checks accept any program in a supported language', () => {
+    assert.deepStrictEqual(validateCode('import sys, os\nprint(sys.argv)', 'py'), { valid: true });
+    assert.deepStrictEqual(validateCode("require('fs').readFileSync(0)", 'js'), { valid: true });
     assert.strictEqual(normalizeLanguage('PY'), 'python');
   });
 
-  await t.test('security policy rejects unsupported languages and non-string code', () => {
+  await t.test('input checks reject unsupported languages, non-strings and oversized code', () => {
     assert.strictEqual(validateCode('print(1)', 'cobol').valid, false);
     assert.strictEqual(validateCode({ length: 1 }, 'javascript').valid, false);
+    assert.strictEqual(validateCode('x'.repeat(50001), 'python').valid, false);
   });
 
-  await t.test('security policy does not flag harmless lookalike identifiers', () => {
-    assert.strictEqual(validateCode('import osmosis_helper', 'python').valid, true);
-    assert.strictEqual(validateCode('const fsm = require("./fsm")', 'javascript').valid, true);
+  await t.test('runs programs that the old deny-list blocked', inDocker, async () => {
+    const py = await executeCode('python', 'import sys\nprint(sys.stdin.readline().strip())', 'hello');
+    assert.strictEqual(py.output, 'hello', py.error);
+    const js = await executeCode('javascript', "console.log(require('fs').readFileSync(0, 'utf8').trim())", 'hello');
+    assert.strictEqual(js.output, 'hello', js.error);
   });
 
   await t.test('sandboxed process does not inherit host secrets from the environment', inDocker, async () => {
