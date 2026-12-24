@@ -36,3 +36,7 @@ Thumbs.db
 
 # Docker
 docker/data/
+
+# Web app
+/web/dist
+/web/test-results
