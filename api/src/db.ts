@@ -25,3 +25,18 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     db.release();
   }
 }
+
+export async function transaction<T>(db: pg.Pool, work: (c: pg.PoolClient) => Promise<T>): Promise<T> {
+  const c = await db.connect();
+  try {
+    await c.query('BEGIN');
+    const result = await work(c);
+    await c.query('COMMIT');
+    c.release();
+    return result;
+  } catch (err) {
+    // A connection that cannot roll back must not be reused: the next save on it would never be committed
+    await c.query('ROLLBACK').then(() => c.release(), () => c.release(true));
+    throw err;
+  }
+}

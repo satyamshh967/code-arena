@@ -70,3 +70,26 @@ another setter and the author, and search every answer for the hidden text.
 **5. The answer to a submission is lost. The student clicks again. What happens?** (`web/src/Solve.tsx`)
 The page reuses the same key for the same code, and the database allows one row per person and key. The second
 request gets the first submission back. A browser test cuts the connection to prove it.
+
+## Phase 3
+
+**1. A student clicks Submit one second before the end, and the answer gets lost. What happens?** (`api/src/judging.ts`)
+The page tries again with the same key. The server looks for that key before it checks the time, finds the
+submission from before the end and returns it. Without that order, the student would see "contest over" and
+believe the work was lost.
+
+**2. Why not add to a score when a verdict arrives?** (`api/src/standings.ts`)
+A later attempt can be judged before an earlier one, and a rejudge can change any of them. Then the penalty is
+wrong and nothing shows it. Working out the whole table from the attempts gives the same answer in any order.
+
+**3. How does the freeze stay secret?**
+The server builds a separate table in which late attempts have no verdict, so the browser never gets them.
+Hiding them in the page would leave them readable in the developer tools.
+
+**4. A test was wrong and you fix it during the contest. What do students notice?**
+Their old verdicts stay until the new ones arrive. Rejudges have a lower priority, so live submissions are
+not slowed down. The server refuses a rejudge until the reference solution passes the new tests.
+
+**5. 300 people watch the leaderboard. Why does that not overload the database?** (`api/src/contests.ts`)
+The table is worked out at most once every two seconds, and everyone who asks in between shares that result.
+The first request stores the promise, not the answer, so requests that arrive together also share it.

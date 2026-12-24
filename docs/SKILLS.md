@@ -9,6 +9,9 @@ Phase 2 used `nodejs-backend-patterns`, `security-review`, `impeccable`, `vercel
 `accessibility` and `playwright-best-practices`. Nothing new was installed. `impeccable`'s round of picking
 from several designs was skipped, because the look was already chosen.
 
+Phase 3 used `postgresql-table-design`, `api-and-interface-design`, `k6`, `playwright-best-practices`,
+`accessibility` and `security-review`. Nothing new was installed.
+
 Looked in: the session's skill list, `~/.claude/skills`, `~/.agents/skills`, installed plugins.
 This project has no `.claude/skills` folder yet.
 

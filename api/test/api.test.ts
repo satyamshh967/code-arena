@@ -24,7 +24,7 @@ const post = (path: string, token: string, body: unknown) =>
   fetch(base + path, { method: 'POST', headers: auth(token), body: JSON.stringify(body) });
 let student = ''; // a session cookie
 const as = (cookie: string, method: string, path: string, body?: unknown, headers = {}) =>
-  fetch(base + path, { method, redirect: 'manual', headers: { Cookie: cookie, 'Content-Type': 'application/json', ...headers }, body: body === undefined ? null : JSON.stringify(body) });
+  fetch(base + path, { method, redirect: 'manual', headers: { Cookie: cookie, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID(), ...headers }, body: body === undefined ? null : JSON.stringify(body) });
 const submit = (body: unknown = sum, key: string = randomUUID(), who = student) =>
   as(who, 'POST', '/api/submissions', body, { 'Idempotency-Key': key });
 const mails: { to: string; code: string }[] = [];
@@ -90,7 +90,7 @@ after(async () => {
   await admin.end();
 });
 beforeEach(async () => {
-  await db.query('TRUNCATE problems, submissions, users, login_codes CASCADE');
+  await db.query('TRUNCATE problems, submissions, users, login_codes, contests CASCADE');
   student = await signIn(`${randomUUID()}@college.test`); // new each time, because sign-in is rate limited
   await db.query(`WITH p AS (INSERT INTO problems (slug, published, time_limit_ms, memory_limit_mb) VALUES ('sum', true, 1000, 128) RETURNING id)
                   INSERT INTO problem_tests SELECT id, n, n || ' 1', (n + 1)::text FROM p, generate_series(1, 12) n`);
@@ -445,4 +445,274 @@ test('the list shows what someone has solved', async () => {
   const list = async (who: string) => ((await (await as(who, 'GET', '/api/problems')).json()) as any).problems;
   assert.equal((await list(student))[0].solved, true);
   assert.equal((await list(''))[0].solved, false);
+});
+
+const HOUR = 3_600_000;
+const contestBody = (change = {}) => ({
+  title: 'Winter round', description: 'Be kind.', startsAt: new Date(Date.now() + HOUR).toISOString(),
+  endsAt: new Date(Date.now() + 2 * HOUR).toISOString(), freezeMinutes: 0, problems: ['hidden'], ...change,
+});
+/** Moves a contest in time, as if we had waited. */
+const shift = (id: string, starts: number, ends: number) =>
+  db.query(`UPDATE contests SET starts_at = now() + $2 * interval '1 minute', ends_at = now() + $3 * interval '1 minute' WHERE id = $1`, [id, starts, ends]);
+const json = async (res: Response | Promise<Response>) => (await (await res).json()) as any;
+/** An organiser, a student who joined, and a contest that starts in an hour with one unpublished problem: a sample and a hidden test. */
+async function contest(change = {}) {
+  const boss = await signIn(`${randomUUID()}@college.test`, 'organiser');
+  await db.query(`WITH p AS (INSERT INTO problems (slug, title, statement, time_limit_ms, memory_limit_mb, reference_source) VALUES ('hidden', 'Secret title', 'SECRET TEXT', 1000, 128, 'ref') RETURNING id),
+                  s AS (INSERT INTO submissions (idempotency_key, problem_id, language, source) SELECT gen_random_uuid(), id, 'python', 'ref' FROM p RETURNING id),
+                  j AS (INSERT INTO judgings (submission_id, status, verdict) SELECT id, 'done', 'accepted' FROM s)
+                  INSERT INTO problem_tests SELECT id, n, n::text, n::text, n = 1 FROM p, generate_series(1, 2) n`);
+  await db.query(`UPDATE problems SET check_id = (SELECT id FROM submissions WHERE source = 'ref') WHERE slug = 'hidden'`);
+  const res = await as(boss, 'POST', '/api/contests', contestBody(change));
+  assert.equal(res.status, 201);
+  const { id } = await json(res);
+  await as(student, 'PATCH', '/api/me', { name: 'Asha' });
+  assert.equal((await as(student, 'POST', `/api/contests/${id}/register`)).status, 204);
+  return { boss, id: id as string, url: `/api/contests/${id}`, entry: { problem: 'hidden', language: 'python', source: 'print(1)', contest: id as string } };
+}
+const judge = async (verdict: string, failedTest: number | null = null) => {
+  const job = await claim();
+  assert.equal((await finish(job.id, { ...accepted(job.attempt), verdict, failedTest })).status, 204);
+  return job;
+};
+
+test('nothing about the problems is shown before the start, or to people who have not joined', async () => {
+  const { id, url, entry } = await contest();
+  const outsider = await signIn(`${randomUUID()}@college.test`);
+  const secret = async (who: string) => {
+    const all = await Promise.all([url, `${url}/problems/1`, `${url}/board`, '/api/contests', '/api/problems', '/api/problems/hidden'].map(async (p) => (await as(who, 'GET', p)).text()));
+    return /secret/i.test(all.join());
+  };
+  assert.equal(await secret(student), false);
+  assert.equal(await codeOf(await submit(entry)), 'CLOSED');
+
+  await shift(id, -10, 50);
+  assert.equal(await secret(student), true);
+  assert.equal((await json(as(outsider, 'GET', url))).problems, null);
+  assert.equal(await codeOf(await as(outsider, 'GET', `${url}/problems/1`)), 'NOT_OPEN');
+  assert.equal(await codeOf(await submit(entry, randomUUID(), outsider)), 'CLOSED');
+  assert.equal((await json(as(student, 'GET', url))).problems[0].checked, undefined);
+});
+
+test('the server decides when a contest ends, and a retry still finds what was sent in time', async () => {
+  const { id, url, entry } = await contest();
+  await shift(id, -60, 0.01); // ends in 0.6 seconds
+  const key = randomUUID();
+  const sent = await json(submit(entry, key));
+  assert.ok(sent.id);
+  await sleep(700);
+  assert.deepEqual(await json(submit(entry, key)), sent);
+  assert.equal(await codeOf(await submit(entry)), 'CLOSED');
+  assert.equal((await db.query('SELECT 1 FROM submissions WHERE contest_id = $1', [id])).rowCount, 1);
+  assert.equal(await codeOf(await as(student, 'PUT', `${url}/drafts`, { problem: 'hidden', language: 'python', source: 'x' })), 'NOT_RUNNING');
+  assert.equal(await codeOf(await as(await signIn(`${randomUUID()}@college.test`), 'POST', `${url}/register`)), 'OVER');
+});
+
+test('practice gives no free tries while a problem is in a running contest', async () => {
+  const { id, boss } = await contest({ problems: ['sum', 'hidden'] });
+  assert.equal(await codeOf(await as(boss, 'POST', '/api/problems/hidden/publish')), 'IN_CONTEST');
+  assert.equal((await submit()).status, 202);
+  await shift(id, -1, 60);
+  assert.equal(await codeOf(await submit()), 'CLOSED');
+  await shift(id, -60, -1);
+  assert.equal((await submit()).status, 202);
+  assert.equal((await as(boss, 'POST', '/api/problems/hidden/publish')).status, 204);
+});
+
+test('contest submissions are judged before practice, and rejudges last', async () => {
+  const { id, url, boss, entry } = await contest();
+  await submit();
+  await shift(id, -1, 60);
+  await submit(entry);
+  assert.equal((await judge('wrong_answer', 2)).source, entry.source);
+  assert.deepEqual(await json(as(boss, 'POST', `${url}/problems/1/rejudge`)), { count: 1 });
+  assert.deepEqual(await json(as(boss, 'POST', `${url}/problems/1/rejudge`)), { count: 0 }); // still waiting
+  assert.equal((await claim()).samples, 0); // the practice problem has no samples
+  assert.equal((await claim()).samples, 1);
+});
+
+test('the leaderboard counts penalties, freezes, and shows everything after the reveal', async () => {
+  const { id, url, boss, entry } = await contest({ freezeMinutes: 60 });
+  await shift(id, -30, 90);
+  const key = randomUUID();
+  await Promise.all(Array.from({ length: 5 }, () => submit(entry, key)));
+  await judge('wrong_answer', 1); // on the sample, free
+  await submit(entry);
+  await judge('wrong_answer', 2);
+  const before = await json(as(student, 'GET', `${url}/board`));
+  assert.deepEqual(before.rows.map((r: any) => [r.name, r.solved, r.cells[0]]), [['Asha', 0, { minute: null, tries: 1, pending: 0 }]]);
+  assert.ok(!JSON.stringify(before).includes('@'), 'no email addresses');
+
+  await shift(id, -70, 50); // frozen for ten minutes now
+  await db.query(`UPDATE submissions SET created_at = now() - interval '40 minutes' WHERE contest_id = $1`, [id]);
+  await submit(entry);
+  await judge('accepted');
+  await sleep(2100); // the leaderboard is kept for two seconds
+  const frozen = await json(as(student, 'GET', `${url}/board?everything=1`));
+  assert.deepEqual([frozen.frozen, frozen.rows[0].solved, frozen.rows[0].cells[0].pending], [true, 0, 1]);
+  assert.equal((await json(as(boss, 'GET', `${url}/board?everything=1`))).rows[0].solved, 1);
+  assert.equal((await json(as(student, 'GET', url))).problems[0].minute, 70); // people see their own result
+  assert.equal(await codeOf(await as(boss, 'POST', `${url}/reveal`)), 'NOT_OVER');
+
+  await shift(id, -121, -1); // the attempt was two seconds ago, in minute 120
+  assert.equal(await codeOf(await as(student, 'POST', `${url}/reveal`)), 'FORBIDDEN');
+  assert.equal((await as(boss, 'POST', `${url}/reveal`)).status, 204);
+  const res = await as(student, 'GET', `${url}/board`);
+  const same = await as(student, 'GET', `${url}/board`, undefined, { 'If-None-Match': res.headers.get('etag')!, 'Cache-Control': 'max-age=0' });
+  assert.equal(same.status, 304);
+  assert.deepEqual([(await json(res)).frozen, (await json(as(boss, 'GET', `${url}/board`))).rows[0].penalty], [false, 140]);
+});
+
+test('during a rejudge the old verdict counts, then the new one', async () => {
+  const { id, url, boss, entry } = await contest();
+  await shift(id, -5, 60);
+  const { id: sent } = await json(submit(entry));
+  await judge('wrong_answer', 2);
+  await as(boss, 'POST', `${url}/problems/1/rejudge`);
+  assert.equal((await read(sent)).verdict, 'wrong_answer');
+  await judge('accepted');
+  assert.equal((await read(sent)).verdict, 'accepted');
+  await as(boss, 'POST', `${url}/problems/1/rejudge`);
+  await judge('judge_error');
+  assert.equal((await read(sent)).verdict, 'accepted');
+  assert.equal((await json(as(student, 'GET', url))).problems[0].minute, 5);
+  // Waiting rejudges must not stop someone from submitting
+  await as(boss, 'POST', `${url}/problems/1/rejudge`);
+  assert.equal((await submit(entry)).status, 202);
+  // Tests that the reference solution has not passed are not used for a rejudge
+  await db.query(`UPDATE problems SET check_id = NULL WHERE slug = 'hidden'`);
+  assert.equal(await codeOf(await as(boss, 'POST', `${url}/problems/1/rejudge`)), 'NOT_CHECKED');
+});
+
+test('a draft moves to another computer and stays private', async () => {
+  const { id, url } = await contest();
+  await shift(id, -5, 60);
+  const other = await signIn(`${randomUUID()}@college.test`);
+  await as(other, 'PATCH', '/api/me', { name: 'Ben' });
+  await as(other, 'POST', `${url}/register`);
+  for (const source of ['first', 'second']) {
+    assert.equal((await as(student, 'PUT', `${url}/drafts`, { problem: 'hidden', language: 'cpp', source })).status, 204);
+  }
+  assert.deepEqual((await json(as(student, 'GET', `${url}/problems/1`))).drafts, { cpp: 'second' });
+  assert.deepEqual((await json(as(other, 'GET', `${url}/problems/1`))).drafts, {});
+});
+
+test('questions are private until an organiser shares the answer', async () => {
+  const { id, url, boss } = await contest();
+  const other = await signIn(`${randomUUID()}@college.test`);
+  await shift(id, -5, 60);
+  const key = { 'Idempotency-Key': randomUUID() };
+  await Promise.all([1, 2, 3].map(async () => assert.equal((await as(student, 'POST', `${url}/questions`, { text: 'Is zero allowed?', position: 1 }, key)).status, 204)));
+  assert.equal(await codeOf(await as(other, 'POST', `${url}/questions`, { text: 'Hi', position: null })), 'NOT_OPEN');
+  const seen = async (who: string) => (await json(as(who, 'GET', url))).questions;
+  assert.equal((await seen(other)).length, 0);
+  const [q, ...rest] = await seen(boss);
+  assert.deepEqual([q.question, q.position, q.name, rest.length], ['Is zero allowed?', 1, 'Asha', 0]);
+  assert.equal(await codeOf(await as(student, 'PATCH', `${url}/questions/${q.id}`, { answer: 'Yes', public: true })), 'FORBIDDEN');
+  assert.equal((await as(boss, 'PATCH', `${url}/questions/${q.id}`, { answer: 'Yes', public: true })).status, 204);
+  await as(boss, 'POST', `${url}/questions`, { text: 'Lunch is at one', position: null });
+  await as(other, 'PATCH', '/api/me', { name: 'Ben' });
+  await as(other, 'POST', `${url}/register`);
+  assert.deepEqual((await seen(other)).map((x: any) => [x.question, x.answer, x.name]), [[null, 'Lunch is at one', null], ['Is zero allowed?', 'Yes', null]]);
+});
+
+test('organisers change a contest only in safe ways', async () => {
+  const { id, url, boss, entry } = await contest();
+  assert.equal(await codeOf(await as(student, 'POST', '/api/contests', contestBody())), 'FORBIDDEN');
+  assert.equal(await codeOf(await as(boss, 'POST', `${url}/register`)), 'ORGANISER');
+  assert.equal((await as(boss, 'POST', '/api/contests', contestBody({ endsAt: new Date(0).toISOString() }))).status, 422);
+  assert.equal(await codeOf(await as(boss, 'POST', '/api/contests', contestBody({ problems: ['nope'] }))), 'UNKNOWN_PROBLEM');
+  await db.query(`INSERT INTO problems (slug, time_limit_ms, memory_limit_mb) VALUES ('raw', 1000, 128)`);
+  assert.equal(await codeOf(await as(boss, 'POST', '/api/contests', contestBody({ problems: ['raw'] }))), 'NOT_CHECKED');
+  assert.equal(await count('contests'), 1); // a refused one leaves nothing behind
+  assert.equal(await codeOf(await as(boss, 'DELETE', url)), 'IN_USE');
+
+  await shift(id, -5, 60);
+  await submit(entry);
+  const { startsAt } = await json(as(boss, 'GET', url));
+  assert.equal(await codeOf(await as(boss, 'PUT', url, contestBody())), 'STARTED');
+  assert.equal(await codeOf(await as(boss, 'PUT', url, contestBody({ startsAt, problems: ['sum'] }))), 'HAS_SUBMISSIONS');
+  await db.query(`UPDATE problems SET check_id = NULL WHERE slug = 'hidden'`); // under repair, and the end still moves
+  assert.equal((await as(boss, 'PUT', url, contestBody({ startsAt, problems: ['sum', 'hidden'] }))).status, 204);
+  assert.deepEqual((await json(as(student, 'GET', url))).problems.map((p: any) => [p.slug, p.pending]), [['sum', 0], ['hidden', 1]]);
+  const empty = (await json(as(boss, 'POST', '/api/contests', contestBody({ problems: [] })))).id;
+  assert.equal((await as(boss, 'DELETE', `/api/contests/${empty}`)).status, 204);
+});
+
+test('results open safely in a spreadsheet', async () => {
+  const { url, boss } = await contest();
+  await as(student, 'PATCH', '/api/me', { name: '=1+1,"x"' });
+  assert.equal((await as(student, 'GET', `${url}/results.csv`)).status, 403);
+  const csv = await (await as(boss, 'GET', `${url}/results.csv`)).text();
+  assert.match(csv, /"1","'=1\+1,""x""","[^"]+@college\.test","0","0","","0"\r\n$/);
+});
+
+test('extending a frozen contest keeps hidden results hidden', async () => {
+  const { id, url, boss, entry } = await contest({ freezeMinutes: 30 });
+  await shift(id, -60, 10); // frozen for 20 minutes
+  await submit(entry);
+  await judge('accepted');
+  const { startsAt } = await json(as(boss, 'GET', url));
+  const endsAt = new Date(Date.now() + HOUR).toISOString();
+  assert.equal((await as(boss, 'PUT', url, contestBody({ startsAt, endsAt, freezeMinutes: 30 }))).status, 204);
+  const board = await json(as(student, 'GET', `${url}/board`));
+  assert.deepEqual([board.frozen, board.rows[0].solved], [true, 0]);
+});
+
+test('a problem cannot be in two contests that have not ended', async () => {
+  const { id, boss } = await contest();
+  assert.equal(await codeOf(await as(boss, 'POST', '/api/contests', contestBody())), 'IN_ANOTHER_CONTEST');
+  await shift(id, -60, -1);
+  const key = { 'Idempotency-Key': randomUUID() };
+  const [a, b] = await Promise.all([1, 2].map(() => json(as(boss, 'POST', '/api/contests', contestBody(), key))));
+  assert.ok(a.id && a.id === b.id, 'a retry creates one contest');
+  assert.equal(await count('contests'), 2);
+});
+
+test('making a test a sample later does not change old penalties', async () => {
+  const { id, url, entry } = await contest();
+  await shift(id, -5, 60);
+  await submit(entry);
+  await judge('wrong_answer', 2);
+  await db.query('UPDATE problem_tests SET sample = true');
+  assert.equal((await json(as(student, 'GET', url))).problems[0].tries, 1);
+});
+
+test('final results wait for every verdict, and a failed rejudge is reported', async () => {
+  const { id, url, boss, entry } = await contest({ freezeMinutes: 5 });
+  await shift(id, -5, 60);
+  await submit(entry);
+  await judge('wrong_answer', 2);
+  await shift(id, -60, -1);
+  await as(boss, 'POST', `${url}/problems/1/rejudge`);
+  assert.equal(await codeOf(await as(boss, 'POST', `${url}/reveal`)), 'STILL_JUDGING');
+  assert.equal(await codeOf(await as(boss, 'GET', `${url}/results.csv`)), 'STILL_JUDGING');
+  await judge('judge_error');
+  assert.equal((await json(as(boss, 'GET', url))).failed, 1);
+  assert.equal((await json(as(student, 'GET', url))).failed, undefined);
+  assert.equal((await as(boss, 'POST', `${url}/reveal`)).status, 204);
+});
+
+test('nobody can flood the judge with parallel submissions, checks or a problem without tests', async () => {
+  const { id, boss, entry } = await contest();
+  const source = { title: 'T', statement: 'S', timeLimitMs: 1000, memoryLimitMb: 128, referenceLanguage: 'python', referenceSource: 'x' };
+  const put = (tests: object[]) => as(boss, 'PUT', '/api/problems/hidden', { ...source, tests });
+  assert.equal(await codeOf(await put([])), 'IN_CONTEST');
+  const checks: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    await put([{ input: '1', expected: '1', sample: true }]);
+    checks.push((await as(boss, 'POST', '/api/problems/hidden/check')).status);
+  }
+  assert.deepEqual(checks, [202, 202, 202, 429]);
+  await shift(id, -5, 60);
+  const sent = await Promise.all(Array.from({ length: 15 }, () => submit(entry)));
+  assert.equal(sent.filter((r) => r.status === 202).length, 5);
+});
+
+test('a contest submission does not tell whether a hidden problem exists', async () => {
+  const { id, entry } = await contest({ problems: [] });
+  await shift(id, -5, 60);
+  assert.equal(await codeOf(await submit(entry)), 'CLOSED');
+  assert.equal(await codeOf(await submit({ ...entry, problem: 'nope' })), 'CLOSED');
 });

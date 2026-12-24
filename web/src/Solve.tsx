@@ -1,7 +1,7 @@
-import { type KeyboardEvent, lazy, type PointerEvent, Suspense, useRef, useState } from 'react';
+import { type KeyboardEvent, lazy, type PointerEvent, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Statement } from './Statement.tsx';
 import { Link, useParams } from 'react-router';
-import { api, ApiError, type Language, type Problem as ProblemData, type Sample, store, type Submission, type SubmissionDetail, useData } from './api.ts';
+import { api, ApiError, type Language, type Problem as ProblemData, type Sample, store, type Submission, type SubmissionDetail, useAttempt, useData } from './api.ts';
 import { useVerdict, waiting } from './judging.ts';
 import { LANGUAGES, LoadError, Problem, Skeleton, useMe, useTitle, VerdictLabel } from './ui.tsx';
 
@@ -86,19 +86,24 @@ function History({ data, slug }: { data: Submission[] | undefined; slug: string 
   );
 }
 
-function Workspace({ problem }: { problem: ProblemData }) {
+/** Set when the problem is solved in a contest. `save` keeps a draft on the server, so it survives a broken computer. */
+export type InContest = { id: string; open: boolean; drafts: Partial<Record<Language, string>>; save: (language: Language, source: string) => Promise<void>; judged: () => void };
+
+export function Workspace({ problem, contest }: { problem: ProblemData; contest?: InContest }) {
   const { user } = useMe();
   const { slug, samples } = problem;
   const [tab, setTab] = useState<'problem' | 'history' | 'code'>('problem');
   const [split, setSplit] = useState(() => Number(store.get('split')) || 45);
   const saved = store.get('language');
   const [language, setLanguage] = useState<Language>(isLanguage(saved) ? saved : 'python');
-  const draft = `draft:${slug}:${language}`;
+  // In a contest the draft carries the person's id, because students share lab computers
+  const draft = contest ? `draft:${contest.id}:${user?.id}:${slug}:${language}` : `draft:${slug}:${language}`;
+  const mayLeave = contest ? contest.open : problem.published;
   const code = useRef('');
   const [id, setId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
-  const history = useData<{ submissions: Submission[] }>(user ? `/submissions?problem=${slug}` : null);
+  const history = useData<{ submissions: Submission[] }>(user ? `/submissions?problem=${slug}${contest ? `&contest=${contest.id}` : ''}` : null);
   const newest = history.data?.submissions[0];
   // After a reload, keep following a submission that was still being judged
   const following = id ?? (newest && newest.status !== 'done' ? newest.id : null);
@@ -109,20 +114,18 @@ function Workspace({ problem }: { problem: ProblemData }) {
     setRefreshed(result.id);
     setId(result.id);
     history.reload();
+    contest?.judged();
   }
 
-  // One key for one piece of code: trying again after a lost connection cannot submit it twice
-  const attempt = useRef({ code: '', key: '' });
+  const attempt = useAttempt();
   async function submit() {
     if (sending || !user) return;
     const source = code.current;
-    const wanted = `${language}\n${source}`;
-    if (attempt.current.code !== wanted) attempt.current = { code: wanted, key: crypto.randomUUID() };
     setSending(true);
     setError('');
     try {
-      setId((await api<{ id: string }>('/submissions', 'POST', { problem: slug, language, source }, { 'Idempotency-Key': attempt.current.key })).id);
-      attempt.current = { code: '', key: '' };
+      setId((await api<{ id: string }>('/submissions', 'POST', { problem: slug, language, source, contest: contest?.id }, attempt.headers(`${language}\n${source}`))).id);
+      attempt.done();
       setTab('code');
     } catch (err) {
       setError(err instanceof ApiError && err.status === 401 ? 'You were signed out. Sign in again: your code is saved in this browser.' : (err as Error).message);
@@ -145,7 +148,8 @@ function Workspace({ problem }: { problem: ProblemData }) {
     if (step) { e.preventDefault(); resize(split + step); }
   };
 
-  const initial = store.get(draft) ?? STARTERS[language];
+  // Code on this computer wins only if it never reached the server
+  const initial = (contest && !store.get(`${draft}:unsent`) ? contest.drafts[language] : null) ?? store.get(draft) ?? STARTERS[language];
   const tabs = [['problem', 'Problem'], ['history', 'Submissions'], ['code', 'Code']] as const;
   return (
     <main className="solve" ref={box} data-tab={tab} style={{ '--split': `${split}%` } as React.CSSProperties}>
@@ -157,7 +161,7 @@ function Workspace({ problem }: { problem: ProblemData }) {
         <p className="muted row">
           <span>{problem.timeLimitMs / 1000} s</span><span>{problem.memoryLimitMb} MB</span>
           {problem.canEdit ? <Link to={`/problems/${slug}/edit`}>Edit</Link> : null}
-          {problem.published ? null : <span className="tag">Draft</span>}
+          {problem.published || contest ? null : <span className="tag">Draft</span>}
         </p>
         {tab === 'history' ? (
           <section aria-label="Your submissions">
@@ -176,14 +180,14 @@ function Workspace({ problem }: { problem: ProblemData }) {
           <select id="language" value={language} onChange={(e) => { setLanguage(e.target.value as Language); store.set('language', e.target.value); }}>
             {Object.entries(LANGUAGES).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
           </select>
-          {!problem.published ? <span className="muted">Publish the problem to submit</span>
+          {!mayLeave ? <span className="muted">{contest ? 'You cannot submit now' : 'Publish the problem to submit'}</span>
             : user ? <button className="primary" disabled={sending} onClick={() => void submit()} title="Ctrl+Enter">{sending ? 'Sending…' : 'Submit'}<kbd>Ctrl Enter</kbd></button>
               : <Link className="button primary" to={`/signin?next=/problems/${slug}`}>Sign in to submit</Link>}
         </div>
-        <CodeBox key={draft} draft={draft} language={language} initial={initial} code={code} submit={() => void submit()} />
+        <CodeBox key={draft} draft={draft} language={language} initial={initial} code={code} submit={() => void submit()} save={contest?.open ? contest.save : undefined} />
         <div className="result" role="status">
           {error ? <Problem>{error}</Problem> : null}
-          {following ? done ? <Result result={result} samples={samples} /> : <p className="judging">{waiting(result)}</p>
+          {following ? done ? <><Result result={result} samples={samples} />{contest && isFree(result, samples) ? <p className="muted">No penalty for this one.</p> : null}</> : <p className="judging">{waiting(result)}</p>
             : error ? null : <p className="muted">Your verdict appears here.</p>}
         </div>
       </div>
@@ -192,17 +196,49 @@ function Workspace({ problem }: { problem: ProblemData }) {
 }
 
 /** Separate, so that typing does not draw the whole page again. */
-function CodeBox({ draft, language, initial, code, submit }: {
-  draft: string; language: Language; initial: string; code: React.RefObject<string>; submit: () => void;
+function CodeBox({ draft, language, initial, code, submit, save }: {
+  draft: string; language: Language; initial: string; code: React.RefObject<string>; submit: () => void; save: InContest['save'] | undefined;
 }) {
   useState(() => { code.current = initial; });
+  const sync = useSync(draft, language, save);
   return (
     <Suspense fallback={<div className="editor"><Skeleton lines={3} /></div>}>
       <Editor label="Your code" language={language} initial={initial} onSubmit={submit}
-        onChange={(text) => { code.current = text; store.set(draft, text); }} />
+        onChange={(text) => { code.current = text; store.set(draft, text); sync(text); }} />
     </Suspense>
   );
 }
+
+/** Sends the code to the server a few seconds after typing, and keeps trying while there is no connection. */
+function useSync(draft: string, language: Language, save: InContest['save'] | undefined) {
+  const latest = useRef({ text: '', sent: true, busy: false, save });
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => { latest.current.save = save; });
+  const send = useCallback(async () => {
+    timer.current = undefined;
+    const { text, busy, save } = latest.current;
+    if (latest.current.sent || busy || !save) return;
+    latest.current.busy = true; // one at a time, so an older text cannot arrive last
+    try {
+      await save(language, text);
+      if (latest.current.text === text) { latest.current.sent = true; store.set(`${draft}:unsent`, ''); }
+    } catch (err) {
+      if (err instanceof ApiError && [401, 409].includes(err.status)) return; // signed out, or the contest is over
+    } finally { latest.current.busy = false; }
+    if (!latest.current.sent) timer.current ??= setTimeout(() => void send(), 3000);
+  }, [draft, language]);
+  useEffect(() => () => { clearTimeout(timer.current); void send(); }, [send]);
+  return (text: string) => {
+    if (!latest.current.save) return;
+    latest.current.text = text;
+    latest.current.sent = false;
+    store.set(`${draft}:unsent`, '1');
+    timer.current ??= setTimeout(() => void send(), 3000);
+  };
+}
+
+const isFree = (r: SubmissionDetail, samples: Sample[]) =>
+  r.verdict === 'compile_error' || r.verdict === 'judge_error' || (r.verdict !== 'accepted' && r.failedTest !== null && r.failedTest <= samples.length);
 
 export default function Solve() {
   const slug = useParams().slug!;
