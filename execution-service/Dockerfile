@@ -1,4 +1,4 @@
-FROM node:20-alpine
+FROM node:24-alpine
 
 # Install Docker CLI to interact with host Docker daemon if needed
 RUN apk add --no-cache docker-cli
